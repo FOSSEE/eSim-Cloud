@@ -9,7 +9,8 @@ from django.shortcuts import render
 from django.http import HttpResponseNotFound
 from djoser import utils
 from djoser.serializers import TokenSerializer
-from authAPI.serializers import TokenCreateSerializer
+from authAPI.serializers import (
+    TokenCreateSerializer, UserProfileSerializer, UserProfileUpdateSerializer)
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 
@@ -113,6 +114,9 @@ class CustomTokenCreateView(utils.ActionViewMixin, generics.GenericAPIView):
     def _action(self, serializer):
         from rest_framework.authtoken.models import Token
         token, created = Token.objects.get_or_create(user=serializer.user)
+        from django.utils import timezone
+        serializer.user.last_login = timezone.now()
+        serializer.user.save(update_fields=["last_login"])
         data = {
             'auth_token': token.key,
             'user_id': serializer.user.id
@@ -301,3 +305,19 @@ class CustomUserActivationView(generics.GenericAPIView):
         pending_user.delete()
 
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class UserProfileView(generics.RetrieveUpdateAPIView):
+    """
+    GET: Returns full user profile including date_joined, last_login, name
+    PATCH: Update username, email, first_name, last_name
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_serializer_class(self):
+        if self.request.method in ['PUT', 'PATCH']:
+            return UserProfileUpdateSerializer
+        return UserProfileSerializer
+
+    def get_object(self):
+        return self.request.user

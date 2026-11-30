@@ -57,6 +57,8 @@ export default function ComponentProperties () {
   }
 
   const setProps = () => {
+    // SchematicCanvas mirrors this redux update into schematicStore, which
+    // re-renders the component label (see buildComponentCanvasLabel).
     dispatch(setCompProperties(id, val))
   }
 

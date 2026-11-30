@@ -9,6 +9,7 @@ import LayoutMain from '../components/Shared/LayoutMain'
 import SchematicsList from '../components/Dashboard/SchematicsList'
 import DashboardOtherProjects from '../components/Dashboard/DashboardOtherProjects'
 import api from '../utils/Api'
+import UserProfile from '../components/Dashboard/UserProfile'
 
 const useStyles = makeStyles((theme) => ({
   root: {
@@ -60,6 +61,7 @@ export default function Dashboard () {
         {ltiDetails !== null && <Switch>
           <Route exact path="/dashboard" component={() => <SchematicsList ltiDetails={ltiDetails}/>} />
           <Route exact path="/dashboard/schematics"><Redirect to="/dashboard" /></Route>
+          <Route exact path="/dashboard/profile" component={UserProfile} />
           <Route
             exact
             path="/dashboard/review_projects"

@@ -38,6 +38,37 @@ export function annotate () {
   return compiled
 }
 
+// Builds the canvas display label for a component (e.g. "R1\n1k") from its
+// base name (e.g. "R1") and properties, mirroring the same value-display
+// rules used when generating the netlist, so editing a component's value
+// via the Properties panel and generating a netlist always produce the
+// same label.
+export function buildComponentCanvasLabel (baseName, properties) {
+  let label = baseName
+  const prefixChar = (properties.PREFIX || '').charAt(0).toLowerCase()
+  if (prefixChar === 'v' || prefixChar === 'i') {
+    if (properties.NAME !== 'SINE' && properties.NAME !== 'EXP' && properties.NAME !== 'PULSE') {
+      if (properties.VALUE !== undefined) {
+        label = label + '\n' + properties.VALUE
+      }
+    }
+  } else if (prefixChar === 'c' || prefixChar === 'l' || prefixChar === 'r') {
+    if (properties.VALUE !== undefined) {
+      label = label + '\n' + properties.VALUE
+    }
+  } else if (prefixChar === 'm' || prefixChar === 'q') {
+    // MOSFETs and transistors do not show a value line on canvas
+  } else {
+    if (properties.VALUE !== undefined) {
+      label = label + '\n' + properties.VALUE
+    }
+  }
+  if (properties.EXTRA_EXPRESSION && properties.EXTRA_EXPRESSION.length > 0) {
+    label = label + ' ' + properties.EXTRA_EXPRESSION
+  }
+  return label
+}
+
 /**
  * Build the SPICE netlist from the current canvas state.
  * Output shape matches the legacy exporter:

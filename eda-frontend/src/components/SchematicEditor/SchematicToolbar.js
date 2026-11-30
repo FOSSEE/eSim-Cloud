@@ -87,6 +87,7 @@ import {
 import CreateProject from '../Project/CreateProject'
 import api from '../../utils/Api'
 import { importSCHFile } from './Helper/KiCadFileUtils'
+import { schematicStore } from './Canvas/schematicStore'
 import { importKicadSchFile } from './TranslationLayer/importKicadSch'
 import SubmitResults from '../LTI/SubmitResults'
 
@@ -594,8 +595,8 @@ export default function SchematicToolbar ({
     a.dispatchEvent(evt)
   }
 
-  // Download SVG image
-  function downloadText (data, options) {
+  // Download text-based file (SVG, SPICE netlist, etc.)
+  function downloadText (data, options, ext = '.svg') {
     const blob = new Blob(data, options)
     const evt = new MouseEvent('click', {
       view: window,
@@ -603,11 +604,96 @@ export default function SchematicToolbar ({
       cancelable: true
     })
     const a = document.createElement('a')
-    a.setAttribute('download', schSave.title + '_eSim_on_cloud.svg')
+    a.setAttribute('download', schSave.title + '_eSim_on_cloud' + ext)
     a.href = URL.createObjectURL(blob)
     a.target = '_blank'
     a.setAttribute('target', '_blank')
     a.dispatchEvent(evt)
+  }
+  // LTspice .asc symbol mapping (eSim component name -> LTspice symbol)
+  const ltspiceSymbolMap = {
+    Resistor: 'res',
+    Capacitor: 'cap',
+    Inductor: 'ind',
+    VoltageSource: 'voltage',
+    Vdc: 'voltage',
+    Vac: 'voltage',
+    Vsource: 'voltage',
+    CurrentSource: 'current',
+    Idc: 'current',
+    Ground: '',
+    GND: '',
+    Diode: 'diode',
+    NPN: 'npn',
+    PNP: 'pnp',
+    NMOS: 'nmos',
+    PMOS: 'pmos',
+    OpAmp: 'OpAmps\\\\opamp'
+  }
+
+  // eSim reference prefix -> LTspice symbol, used when the name is not mapped
+  const ltspicePrefixMap = {
+    R: 'res',
+    C: 'cap',
+    L: 'ind',
+    V: 'voltage',
+    I: 'current',
+    D: 'diode'
+  }
+
+  function ltspiceSymbolFor (comp) {
+    if (ltspiceSymbolMap[comp.name] !== undefined) return ltspiceSymbolMap[comp.name]
+    if (ltspiceSymbolMap[comp.symbol] !== undefined) return ltspiceSymbolMap[comp.symbol]
+    const upperName = (comp.name || '').toUpperCase()
+    const prefix = (comp.symbol || '').charAt(0).toUpperCase()
+    if (prefix === 'Q') return upperName.includes('PNP') ? 'pnp' : 'npn'
+    if (prefix === 'M') return upperName.includes('PMOS') || upperName.includes('_P') ? 'pmos' : 'nmos'
+    return ltspicePrefixMap[prefix] || 'res'
+  }
+
+  // LTspice works on a 16-unit grid; the canvas uses an 8-unit grid
+  const toAscCoord = (v) => Math.round((v || 0) / 8) * 16
+
+  // Convert eSim schematic (SVG canvas store) to LTspice .asc format
+  function generateLTspiceAsc () {
+    const output = []
+    output.push('Version 4')
+    output.push('SHEET 1 880 680')
+
+    const doc = schematicStore.getState()
+    let sequence = 1
+    for (const comp of doc.components) {
+      const compProps = comp.properties || {}
+      const x = toAscCoord(comp.x)
+      const y = toAscCoord(comp.y)
+
+      if (comp.symbol === 'FLG') continue
+      if (comp.symbol === 'GND' || comp.symbol === 'PWR') {
+        output.push(`FLAG ${x} ${y} 0`)
+        continue
+      }
+
+      const rotation = ((Math.round((comp.rotation || 0) / 90) * 90) % 360 + 360) % 360
+      output.push(`SYMBOL ${ltspiceSymbolFor(comp)} ${x} ${y} R${rotation}`)
+
+      const refName = compProps.PREFIX || ((comp.symbol || 'X').charAt(0).toUpperCase() + sequence)
+      output.push(`SYMATTR InstName ${refName}`)
+
+      if (compProps.VALUE !== undefined && compProps.VALUE !== '') {
+        output.push(`SYMATTR Value ${compProps.VALUE}`)
+      }
+      sequence++
+    }
+
+    // Wires: one WIRE line per polyline segment
+    for (const wire of doc.wires) {
+      const pts = wire.points || []
+      for (let i = 1; i < pts.length; i++) {
+        output.push(`WIRE ${toAscCoord(pts[i - 1].x)} ${toAscCoord(pts[i - 1].y)} ${toAscCoord(pts[i].x)} ${toAscCoord(pts[i].y)}`)
+      }
+    }
+
+    return output.join('\n')
   }
 
   const [imgopen, setImgOpen] = React.useState(false)
@@ -632,6 +718,155 @@ export default function SchematicToolbar ({
       exportImage('JPG').then((v) => {
         downloadImage(v, 'JPG')
       })
+    } else if (value === 'SPICE') {
+      // Generate SPICE netlist and download as .cir file (allows partial circuits)
+      let compNetlist
+      try {
+        compNetlist = GenerateNetList()
+      } catch (e) {
+        compNetlist = { models: '', main: '' }
+      }
+      if (!compNetlist) compNetlist = { models: '', main: '' }
+
+      let printToPlotControlBlock = ''
+      const ctrlblk = (netfile && netfile.controlBlock ? netfile.controlBlock : '').split('\n')
+      for (let line = 0; line < ctrlblk.length; line++) {
+        if (ctrlblk[line].includes('print')) {
+          printToPlotControlBlock += 'plot '
+          let cleanCode = ctrlblk[line].split('print ')[1]
+          cleanCode = cleanCode.split('>')[0]
+          printToPlotControlBlock += cleanCode + '\n'
+        } else {
+          printToPlotControlBlock += ctrlblk[line] + '\n'
+        }
+      }
+      const netlist =
+        ((netfile && netfile.title) || 'Untitled') + '\n\n' +
+        (compNetlist.models || '') + '\n' +
+        (compNetlist.main || '') + '\n' +
+        ((netfile && netfile.controlLine) || '') + '\n' +
+        printToPlotControlBlock + '\n'
+
+      downloadText([netlist], { type: 'text/plain;charset=utf-8;' }, '.cir')
+    } else if (value === 'PDF') {
+      // Generate PDF report (schematic + SPICE netlist)
+      exportImage('SVG').then((svgData) => {
+        if (!svgData) throw new Error('schematic canvas not ready')
+        const { jsPDF: JsPDF } = window.jspdf
+        const doc = new JsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' })
+        const pageWidth = doc.internal.pageSize.getWidth()
+        const pageHeight = doc.internal.pageSize.getHeight()
+
+        // Header
+        doc.setFontSize(18)
+        doc.setFont('helvetica', 'bold')
+        const title = (netfile && netfile.title) || 'Untitled Circuit'
+        doc.text(title, 40, 40)
+
+        doc.setFontSize(10)
+        doc.setFont('helvetica', 'normal')
+        doc.setTextColor(100)
+        const now = new Date().toLocaleString()
+        doc.text('Generated by eSim-Cloud   |   ' + now, 40, 58)
+        doc.setTextColor(0)
+
+        // Divider line
+        doc.setDrawColor(200)
+        doc.line(40, 68, pageWidth - 40, 68)
+
+        // Schematic image (SVG converted to image via canvas)
+        doc.setFontSize(12)
+        doc.setFont('helvetica', 'bold')
+        doc.text('Schematic', 40, 90)
+
+        // Convert SVG string to data URL
+        const svgBlob = new Blob([svgData], { type: 'image/svg+xml' })
+        const svgUrl = URL.createObjectURL(svgBlob)
+        const img = new Image()
+        img.onload = () => {
+          const canvas = document.createElement('canvas')
+          canvas.width = 1200
+          canvas.height = 700
+          const ctx = canvas.getContext('2d')
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(0, 0, canvas.width, canvas.height)
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          const pngData = canvas.toDataURL('image/png')
+
+          const imgWidth = pageWidth - 80
+          const imgHeight = 350
+          doc.addImage(pngData, 'PNG', 40, 100, imgWidth, imgHeight)
+
+          // Netlist section on next page
+          doc.addPage()
+          doc.setFontSize(14)
+          doc.setFont('helvetica', 'bold')
+          doc.text('SPICE Netlist', 40, 40)
+
+          doc.setDrawColor(200)
+          doc.line(40, 50, pageWidth - 40, 50)
+
+          // Build netlist text (same logic as SPICE export)
+          let compNetlist
+          try {
+            compNetlist = GenerateNetList()
+          } catch (e) {
+            compNetlist = { models: '', main: '' }
+          }
+          if (!compNetlist) compNetlist = { models: '', main: '' }
+
+          let printToPlotControlBlock = ''
+          const ctrlblk = (netfile && netfile.controlBlock ? netfile.controlBlock : '').split('\n')
+          for (let line = 0; line < ctrlblk.length; line++) {
+            if (ctrlblk[line].includes('print')) {
+              printToPlotControlBlock += 'plot '
+              let cleanCode = ctrlblk[line].split('print ')[1]
+              cleanCode = cleanCode.split('>')[0]
+              printToPlotControlBlock += cleanCode + '\n'
+            } else {
+              printToPlotControlBlock += ctrlblk[line] + '\n'
+            }
+          }
+          const netlist =
+            title + '\n\n' +
+            (compNetlist.models || '') + '\n' +
+            (compNetlist.main || '') + '\n' +
+            ((netfile && netfile.controlLine) || '') + '\n' +
+            printToPlotControlBlock + '\n'
+
+          doc.setFontSize(9)
+          doc.setFont('courier', 'normal')
+          const netlistLines = doc.splitTextToSize(netlist, pageWidth - 80)
+          doc.text(netlistLines, 40, 70)
+
+          // Footer on each page
+          const totalPages = doc.internal.getNumberOfPages()
+          for (let p = 1; p <= totalPages; p++) {
+            doc.setPage(p)
+            doc.setFontSize(8)
+            doc.setFont('helvetica', 'normal')
+            doc.setTextColor(150)
+            doc.text('eSim-Cloud   |   Page ' + p + ' of ' + totalPages, pageWidth - 40, pageHeight - 20, { align: 'right' })
+            doc.setTextColor(0)
+          }
+
+          doc.save(title + '_eSim_on_cloud.pdf')
+          URL.revokeObjectURL(svgUrl)
+        }
+        img.src = svgUrl
+      }).catch((e) => {
+        console.error('PDF export error:', e)
+        alert('Failed to generate PDF: ' + e.message)
+      })
+    } else if (value === 'LTSPICE') {
+      // Generate LTspice .asc file
+      try {
+        const ascText = generateLTspiceAsc()
+        downloadText([ascText], { type: 'text/plain;charset=utf-8;' }, '.asc')
+      } catch (e) {
+        console.error('LTspice export error:', e)
+        alert('Failed to generate LTspice file: ' + e.message)
+      }
     }
   }
 

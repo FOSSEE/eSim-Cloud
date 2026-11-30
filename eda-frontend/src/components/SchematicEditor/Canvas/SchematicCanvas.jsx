@@ -17,6 +17,7 @@ import {
   wiresAttachedToComponents, applyWireStretch
 } from './geometry'
 import { schematicStore } from './schematicStore'
+import { buildComponentCanvasLabel } from '../Helper/NetlistExporter'
 import { interactionStore, useInteractionState } from './interactionStore'
 import useSchematicWiring from './useSchematicWiring'
 import { computeJunctions, snapProbeToWire } from './junctions'
@@ -118,7 +119,12 @@ const ComponentItem = React.memo(function ComponentItem ({ comp, selected, onMou
   const cx = comp.x + w / 2
   const cy = comp.y + h / 2
   const bbox = componentBBox(comp)
-  const label = (comp.properties && comp.properties.PREFIX) || comp.name
+  const props = comp.properties || {}
+  const baseLabel = props.PREFIX || comp.name
+  // Power/ground/flag symbols carry no SPICE value worth showing
+  const labelLines = ['PWR', 'GND', 'FLG'].includes(comp.symbol)
+    ? [baseLabel]
+    : buildComponentCanvasLabel(baseLabel, props).split('\n')
   return (
     <g data-component-id={comp.id}>
       <g
@@ -142,7 +148,9 @@ const ComponentItem = React.memo(function ComponentItem ({ comp, selected, onMou
         fontWeight="bold"
         pointerEvents="none"
       >
-        {label}
+        {labelLines.map((line, i) => (
+          <tspan key={i} x={bbox.x + bbox.width / 2} dy={i === 0 ? 0 : 12}>{line}</tspan>
+        ))}
       </text>
       {selected && (
         <rect
