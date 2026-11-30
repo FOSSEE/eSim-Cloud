@@ -6,6 +6,14 @@ Usage: python3 test_vhdl_flow.py [base_url]
 Requires the docker compose stack to be up with NVC installed.
 """
 
+import unittest
+
+if __name__ != '__main__':
+    # Live script, not a unit test: `manage.py test` discovers test_*.py, so
+    # skip on import instead of failing on the bare hdl_live_client import.
+    raise unittest.SkipTest('live HDL flow script; run it directly against '
+                            'a running stack')
+
 from hdl_live_client import run_task, check, finish
 
 C = 'vhdl'

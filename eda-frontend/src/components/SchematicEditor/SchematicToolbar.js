@@ -88,6 +88,7 @@ import CreateProject from '../Project/CreateProject'
 import api from '../../utils/Api'
 import { importSCHFile } from './Helper/KiCadFileUtils'
 import { schematicStore } from './Canvas/schematicStore'
+import { generateLTspiceAsc } from './Helper/LtspiceExport'
 import { importKicadSchFile } from './TranslationLayer/importKicadSch'
 import SubmitResults from '../LTI/SubmitResults'
 
@@ -610,91 +611,6 @@ export default function SchematicToolbar ({
     a.setAttribute('target', '_blank')
     a.dispatchEvent(evt)
   }
-  // LTspice .asc symbol mapping (eSim component name -> LTspice symbol)
-  const ltspiceSymbolMap = {
-    Resistor: 'res',
-    Capacitor: 'cap',
-    Inductor: 'ind',
-    VoltageSource: 'voltage',
-    Vdc: 'voltage',
-    Vac: 'voltage',
-    Vsource: 'voltage',
-    CurrentSource: 'current',
-    Idc: 'current',
-    Ground: '',
-    GND: '',
-    Diode: 'diode',
-    NPN: 'npn',
-    PNP: 'pnp',
-    NMOS: 'nmos',
-    PMOS: 'pmos',
-    OpAmp: 'OpAmps\\\\opamp'
-  }
-
-  // eSim reference prefix -> LTspice symbol, used when the name is not mapped
-  const ltspicePrefixMap = {
-    R: 'res',
-    C: 'cap',
-    L: 'ind',
-    V: 'voltage',
-    I: 'current',
-    D: 'diode'
-  }
-
-  function ltspiceSymbolFor (comp) {
-    if (ltspiceSymbolMap[comp.name] !== undefined) return ltspiceSymbolMap[comp.name]
-    if (ltspiceSymbolMap[comp.symbol] !== undefined) return ltspiceSymbolMap[comp.symbol]
-    const upperName = (comp.name || '').toUpperCase()
-    const prefix = (comp.symbol || '').charAt(0).toUpperCase()
-    if (prefix === 'Q') return upperName.includes('PNP') ? 'pnp' : 'npn'
-    if (prefix === 'M') return upperName.includes('PMOS') || upperName.includes('_P') ? 'pmos' : 'nmos'
-    return ltspicePrefixMap[prefix] || 'res'
-  }
-
-  // LTspice works on a 16-unit grid; the canvas uses an 8-unit grid
-  const toAscCoord = (v) => Math.round((v || 0) / 8) * 16
-
-  // Convert eSim schematic (SVG canvas store) to LTspice .asc format
-  function generateLTspiceAsc () {
-    const output = []
-    output.push('Version 4')
-    output.push('SHEET 1 880 680')
-
-    const doc = schematicStore.getState()
-    let sequence = 1
-    for (const comp of doc.components) {
-      const compProps = comp.properties || {}
-      const x = toAscCoord(comp.x)
-      const y = toAscCoord(comp.y)
-
-      if (comp.symbol === 'FLG') continue
-      if (comp.symbol === 'GND' || comp.symbol === 'PWR') {
-        output.push(`FLAG ${x} ${y} 0`)
-        continue
-      }
-
-      const rotation = ((Math.round((comp.rotation || 0) / 90) * 90) % 360 + 360) % 360
-      output.push(`SYMBOL ${ltspiceSymbolFor(comp)} ${x} ${y} R${rotation}`)
-
-      const refName = compProps.PREFIX || ((comp.symbol || 'X').charAt(0).toUpperCase() + sequence)
-      output.push(`SYMATTR InstName ${refName}`)
-
-      if (compProps.VALUE !== undefined && compProps.VALUE !== '') {
-        output.push(`SYMATTR Value ${compProps.VALUE}`)
-      }
-      sequence++
-    }
-
-    // Wires: one WIRE line per polyline segment
-    for (const wire of doc.wires) {
-      const pts = wire.points || []
-      for (let i = 1; i < pts.length; i++) {
-        output.push(`WIRE ${toAscCoord(pts[i - 1].x)} ${toAscCoord(pts[i - 1].y)} ${toAscCoord(pts[i].x)} ${toAscCoord(pts[i].y)}`)
-      }
-    }
-
-    return output.join('\n')
-  }
 
   const [imgopen, setImgOpen] = React.useState(false)
 
@@ -861,7 +777,7 @@ export default function SchematicToolbar ({
     } else if (value === 'LTSPICE') {
       // Generate LTspice .asc file
       try {
-        const ascText = generateLTspiceAsc()
+        const ascText = generateLTspiceAsc(schematicStore.getState())
         downloadText([ascText], { type: 'text/plain;charset=utf-8;' }, '.asc')
       } catch (e) {
         console.error('LTspice export error:', e)
