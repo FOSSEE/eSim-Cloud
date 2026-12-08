@@ -20,13 +20,22 @@
 #   ./setup-dev.sh --test-only run tests against an already running stack
 #   ./setup-dev.sh --status    show container status and URLs
 #   ./setup-dev.sh --logs [service]
-#   ./setup-dev.sh --down      stop the stack (data is kept)
+#   ./setup-dev.sh --down      stop the stack and make sure its port is free
 #   ./setup-dev.sh --reset     DELETE local DB/Redis data and set up from scratch
 #
 # Options:
-#   --yes      do not ask for confirmation (for --reset)
+#   --port N   serve the app on http://localhost:N instead of port 80
+#              (also usable with --down/--status; remembered while running)
+#   --fresh    refresh caches: rebuild images without Docker cache, pull base
+#              images, clear frontend build caches, re-collect static files,
+#              recreate containers (database data is kept)
+#   --yes      do not ask for confirmation (for --reset and freeing a port)
 #   --force    continue even if the disk/RAM checks fail
 #   -h|--help  show this help
+#
+# Examples:
+#   ./setup-dev.sh --port 8080 --fresh   start on :8080 with all caches refreshed
+#   ./setup-dev.sh --down --port 8080    stop it and free port 8080
 
 set -Eeuo pipefail
 
@@ -38,7 +47,8 @@ COMPOSE_FILE="docker-compose.dev.yml"
 ENV_FILE=".env"
 MIN_DISK_GB=15          # images + node_modules for two frontends
 MIN_RAM_GB=4
-PORTS=(80 3000 4200 8000)
+HTTP_PORT=""            # set by --port, else reused from the running stack, else 80
+SIDE_PORTS=(3000 4200 8000)
 ADMIN_USER="admin"
 ADMIN_PASS="admin"      # dev-only default, same as esim-cloud-backend/migrations.sh
 DB_WAIT_SECS=180
@@ -71,6 +81,7 @@ ACTION="up"
 RUN_TESTS=0
 ASSUME_YES=0
 FORCE=0
+FRESH=0
 LOG_SERVICE=""
 
 while [[ $# -gt 0 ]]; do
@@ -83,6 +94,9 @@ while [[ $# -gt 0 ]]; do
     --reset)     ACTION="reset" ;;
     --yes|-y)    ASSUME_YES=1 ;;
     --force)     FORCE=1 ;;
+    --fresh)     FRESH=1 ;;
+    --port)      [[ $# -gt 1 ]] || die "--port needs a number"; HTTP_PORT="$2"; shift ;;
+    --port=*)    HTTP_PORT="${1#*=}" ;;
     -h|--help)   usage; exit 0 ;;
     *)           usage; die "Unknown option: $1" ;;
   esac
@@ -119,6 +133,74 @@ env_get() {
   grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*$//'
 }
 
+# Host port nginx is currently published on (empty if not running).
+running_http_port() {
+  local id
+  id="$(dc ps -q nginx 2>/dev/null | head -n1)"
+  [[ -n "$id" ]] || return 0
+  docker port "$id" 80/tcp 2>/dev/null | head -n1 | sed 's/.*://'
+}
+
+# Decide the HTTP port and export the variables compose substitutes.
+resolve_port() {
+  if [[ -z "$HTTP_PORT" ]]; then
+    HTTP_PORT="$(running_http_port)"
+    HTTP_PORT="${HTTP_PORT:-${ESIM_HTTP_PORT:-80}}"
+  fi
+  [[ "$HTTP_PORT" =~ ^[0-9]+$ ]] && (( HTTP_PORT >= 1 && HTTP_PORT <= 65535 )) \
+    || die "Invalid port: $HTTP_PORT"
+  if (( HTTP_PORT < 1024 )) && [[ "$HTTP_PORT" != 80 ]]; then
+    warn "Port $HTTP_PORT is privileged; rootless Docker may refuse it"
+  fi
+  for p in "${SIDE_PORTS[@]}"; do
+    [[ "$HTTP_PORT" != "$p" ]] || die "Port $p is used internally (3000/4200/8000); pick another --port"
+  done
+  if [[ "$HTTP_PORT" == 80 ]]; then BASE_URL="http://localhost"; else BASE_URL="http://localhost:${HTTP_PORT}"; fi
+  # Shell variables take precedence over --env-file for compose substitution.
+  export ESIM_HTTP_PORT="$HTTP_PORT"
+  export EDA_PUBLIC_URL="${BASE_URL}/eda"
+}
+
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Report (and optionally stop) whatever still listens on a port.
+free_port() {
+  local p="$1" cid pid cmd answer
+  port_busy "$p" || { ok "Port $p is free"; return 0; }
+
+  cid="$(docker ps -q --filter "publish=$p" | head -n1)"
+  if [[ -n "$cid" ]]; then
+    warn "Port $p is held by container $(docker inspect -f '{{.Name}}' "$cid" | sed 's#^/##') ($cid)"
+    if (( ! ASSUME_YES )); then
+      read -r -p "  Stop that container? [y/N] " answer
+      [[ "$answer" =~ ^[Yy]$ ]] || die "Port $p left in use."
+    fi
+    docker stop "$cid" >/dev/null
+    ok "Stopped container $cid; port $p is free"
+    return 0
+  fi
+
+  pid=""
+  if command -v lsof >/dev/null 2>&1; then
+    pid="$(lsof -t -iTCP:"$p" -sTCP:LISTEN 2>/dev/null | head -n1 || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    pid="$(ss -ltnpH "sport = :$p" 2>/dev/null | grep -o 'pid=[0-9]*' | head -n1 | cut -d= -f2 || true)"
+  fi
+  if [[ -z "$pid" ]]; then
+    die "Port $p is in use by a process this user cannot see (likely root). Check: sudo ss -ltnp 'sport = :$p'"
+  fi
+  cmd="$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-80)"
+  warn "Port $p is held by PID $pid: $cmd"
+  if (( ! ASSUME_YES )); then
+    read -r -p "  Terminate PID $pid? [y/N] " answer
+    [[ "$answer" =~ ^[Yy]$ ]] || die "Port $p left in use."
+  fi
+  kill "$pid" 2>/dev/null || die "Could not signal PID $pid (try: sudo kill $pid)"
+  for _ in 1 2 3 4 5; do port_busy "$p" || break; sleep 1; done
+  port_busy "$p" && die "PID $pid still holds port $p (try: kill -9 $pid)"
+  ok "Port $p is free"
+}
+
 # ---------------------------------------------------------------------------
 # 1. Prerequisites
 # ---------------------------------------------------------------------------
@@ -142,6 +224,7 @@ check_prereqs() {
 
   detect_compose
   ok "Compose: ${COMPOSE[0]}${COMPOSE[1]:+ ${COMPOSE[1]}}"
+  resolve_port
 
   # Disk space where Docker stores data (fall back to repo dir).
   local docker_root avail_kb avail_gb
@@ -172,16 +255,21 @@ check_prereqs() {
   fi
 
   # Ports, ignoring ones already held by this project's containers.
-  local ours busy=()
+  local ours busy=() ports=("$HTTP_PORT" "${SIDE_PORTS[@]}") old_http
   ours="$(dc ps --format '{{.Ports}}' 2>/dev/null || true)"
-  for p in "${PORTS[@]}"; do
+  old_http="$(running_http_port)"
+  for p in "${ports[@]}"; do
     if grep -qE "(0\.0\.0\.0|\[::\]|:::?):${p}->" <<<"$ours"; then continue; fi
-    if (exec 3<>"/dev/tcp/127.0.0.1/${p}") 2>/dev/null; then busy+=("$p"); fi
+    if port_busy "$p"; then busy+=("$p"); fi
   done
   if (( ${#busy[@]} )); then
-    die "Port(s) ${busy[*]} already in use. Stop whatever is listening there (e.g. 'sudo ss -ltnp | grep :80')."
+    die "Port(s) ${busy[*]} already in use. Free them with: ./setup-dev.sh --down --port <n>
+     or choose another HTTP port with --port <n>."
   fi
-  ok "Ports ${PORTS[*]} are free"
+  if [[ -n "$old_http" && "$old_http" != "$HTTP_PORT" ]]; then
+    ok "Moving the app from port $old_http to $HTTP_PORT"
+  fi
+  ok "Ports ${ports[*]} are free"
 
   # SELinux: compose mounts already use :z, just inform.
   if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce)" == "Enforcing" ]]; then
@@ -276,10 +364,29 @@ prepare_dirs() {
 # 4. Build
 # ---------------------------------------------------------------------------
 build_images() {
-  step "Building containers (first run compiles ngspice/iverilog/NVC; expect 15-40 min)"
   export DOCKER_CLIENT_TIMEOUT=300 COMPOSE_HTTP_TIMEOUT=300
-  dc build
+  if (( FRESH )); then
+    step "Rebuilding containers without cache (compiles ngspice/iverilog/NVC; expect 15-40 min)"
+    dc build --no-cache --pull
+  else
+    step "Building containers (first run compiles ngspice/iverilog/NVC; expect 15-40 min)"
+    dc build
+  fi
   ok "Images built"
+}
+
+# Clear build caches that survive container restarts (bind-mounted folders).
+clear_caches() {
+  (( FRESH )) || return 0
+  step "Clearing frontend and static caches"
+  dc down --remove-orphans >/dev/null 2>&1 || true
+  # These folders are written by root inside the containers; remove from a container.
+  docker run --rm -v "$ROOT_DIR:/w:z" alpine:3 sh -c '
+    rm -rf /w/eda-frontend/node_modules/.cache \
+           /w/ArduinoFrontend/node_modules/.cache \
+           /w/ArduinoFrontend/.angular \
+           /w/esim-cloud-backend/static'
+  ok "Cleared node_modules/.cache, Angular cache and collected static files"
 }
 
 # ---------------------------------------------------------------------------
@@ -320,7 +427,11 @@ migrate_and_seed() {
   ok "Database schema up to date"
 
   step "Collecting static files"
-  manage collectstatic --noinput >/dev/null
+  if (( FRESH )); then
+    manage collectstatic --noinput --clear >/dev/null
+  else
+    manage collectstatic --noinput >/dev/null
+  fi
   ok "Static files collected"
 
   step "Seeding data"
@@ -360,12 +471,12 @@ wait_http() {
 }
 
 start_stack() {
-  step "Starting the full stack"
-  dc up -d
+  step "Starting the full stack on ${BASE_URL}"
+  if (( FRESH )); then dc up -d --force-recreate; else dc up -d; fi
   wait_http "Django API"       "http://localhost:8000/api/docs" "$BACKEND_WAIT_SECS"  django
   echo "  frontends run 'npm install' on first start; this can take 10+ minutes"
-  wait_http "eSim frontend"    "http://localhost/eda/"           "$FRONTEND_WAIT_SECS" eda-frontend
-  wait_http "Arduino frontend" "http://localhost/arduino/"       "$FRONTEND_WAIT_SECS" arduino-frontend
+  wait_http "eSim frontend"    "${BASE_URL}/eda/"                "$FRONTEND_WAIT_SECS" eda-frontend
+  wait_http "Arduino frontend" "${BASE_URL}/arduino/"            "$FRONTEND_WAIT_SECS" arduino-frontend
 }
 
 print_summary() {
@@ -373,14 +484,14 @@ print_summary() {
 
 ${C_GRN}eSim-Cloud is running.${C_OFF}
 
-  eSim schematic editor  http://localhost/eda/
-  Arduino on Cloud       http://localhost/arduino/
-  API docs (Swagger)     http://localhost/api/docs
-  Django admin           http://localhost/admin/   (${ADMIN_USER} / ${ADMIN_PASS})
+  eSim schematic editor  ${BASE_URL}/eda/
+  Arduino on Cloud       ${BASE_URL}/arduino/
+  API docs (Swagger)     ${BASE_URL}/api/docs
+  Django admin           ${BASE_URL}/admin/   (${ADMIN_USER} / ${ADMIN_PASS})
 
   ./setup-dev.sh --test-only   run the test suites
   ./setup-dev.sh --logs django follow a service's logs
-  ./setup-dev.sh --down        stop everything (data is kept)
+  ./setup-dev.sh --down        stop everything and free port ${HTTP_PORT} (data is kept)
 EOF
 }
 
@@ -430,18 +541,25 @@ reset_data() {
 # ---------------------------------------------------------------------------
 case "$ACTION" in
   status)
-    detect_compose; dc ps; print_summary ;;
+    detect_compose; resolve_port; dc ps
+    if [[ -n "$(running_http_port)" ]]; then print_summary; else warn "Not running"; fi ;;
   logs)
-    detect_compose; dc logs -f --tail 100 ${LOG_SERVICE:+"$LOG_SERVICE"} ;;
+    detect_compose; resolve_port; dc logs -f --tail 100 ${LOG_SERVICE:+"$LOG_SERVICE"} ;;
   down)
-    detect_compose; step "Stopping the stack"; dc down; ok "Stopped (data kept)" ;;
+    detect_compose; resolve_port
+    step "Stopping the stack"
+    dc down --remove-orphans
+    ok "Stopped (data kept)"
+    step "Checking port ${HTTP_PORT}"
+    free_port "$HTTP_PORT" ;;
   test)
-    detect_compose; ensure_running; run_tests ;;
+    detect_compose; resolve_port; ensure_running; run_tests ;;
   reset|up)
     check_prereqs
     ensure_env
     if [[ "$ACTION" == "reset" ]]; then reset_data; fi
     prepare_dirs
+    clear_caches
     build_images
     wait_for_db
     migrate_and_seed
