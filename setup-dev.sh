@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+#
+# setup-dev.sh: one-shot local setup for eSim-Cloud.
+#
+# From a fresh clone this script:
+#   1. checks prerequisites (Docker, Compose, disk, RAM, free ports)
+#   2. creates .env if missing (random DB passwords)
+#   3. builds all containers
+#   4. starts Postgres + Redis and waits until Postgres is ready
+#   5. applies migrations, collects static files
+#   6. seeds the database once (admin user, KiCad symbol libraries, gallery)
+#   7. starts the whole stack and waits until it answers
+#   8. optionally runs the backend and frontend test suites
+#
+# It is idempotent: re-running it skips what is already done.
+#
+# Usage:
+#   ./setup-dev.sh             set up (if needed) and start everything
+#   ./setup-dev.sh --test      same, then run backend + frontend tests
+#   ./setup-dev.sh --test-only run tests against an already running stack
+#   ./setup-dev.sh --status    show container status and URLs
+#   ./setup-dev.sh --logs [service]
+#   ./setup-dev.sh --down      stop the stack (data is kept)
+#   ./setup-dev.sh --reset     DELETE local DB/Redis data and set up from scratch
+#
+# Options:
+#   --yes      do not ask for confirmation (for --reset)
+#   --force    continue even if the disk/RAM checks fail
+#   -h|--help  show this help
+
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="docker-compose.dev.yml"
+ENV_FILE=".env"
+MIN_DISK_GB=15          # images + node_modules for two frontends
+MIN_RAM_GB=4
+PORTS=(80 3000 4200 8000)
+ADMIN_USER="admin"
+ADMIN_PASS="admin"      # dev-only default, same as esim-cloud-backend/migrations.sh
+DB_WAIT_SECS=180
+BACKEND_WAIT_SECS=300
+FRONTEND_WAIT_SECS=1200 # first `npm install` inside the containers is slow
+
+cd "$ROOT_DIR"
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YLW=$'\033[33m'; C_BLU=$'\033[34m'; C_OFF=$'\033[0m'
+else
+  C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_OFF=""
+fi
+step() { printf '\n%s==> %s%s\n' "$C_BLU" "$*" "$C_OFF"; }
+ok()   { printf '%s  ✓ %s%s\n' "$C_GRN" "$*" "$C_OFF"; }
+warn() { printf '%s  ! %s%s\n' "$C_YLW" "$*" "$C_OFF" >&2; }
+die()  { printf '%s  ✗ %s%s\n' "$C_RED" "$*" "$C_OFF" >&2; exit 1; }
+
+trap 'die "Failed at line $LINENO: $BASH_COMMAND"' ERR
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+ACTION="up"
+RUN_TESTS=0
+ASSUME_YES=0
+FORCE=0
+LOG_SERVICE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --test)      RUN_TESTS=1 ;;
+    --test-only) ACTION="test" ;;
+    --status)    ACTION="status" ;;
+    --logs)      ACTION="logs"; if [[ $# -gt 1 && "$2" != --* ]]; then LOG_SERVICE="$2"; shift; fi ;;
+    --down)      ACTION="down" ;;
+    --reset)     ACTION="reset" ;;
+    --yes|-y)    ASSUME_YES=1 ;;
+    --force)     FORCE=1 ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           usage; die "Unknown option: $1" ;;
+  esac
+  shift
+done
+
+# ---------------------------------------------------------------------------
+# Compose detection
+# ---------------------------------------------------------------------------
+COMPOSE=()
+detect_compose() {
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE=(docker-compose)
+  else
+    die "Docker Compose not found. Install the Compose plugin: https://docs.docker.com/compose/install/"
+  fi
+  COMPOSE+=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+}
+dc() { "${COMPOSE[@]}" "$@"; }
+
+# True if the service's container is running (works with Compose v1 and v2).
+is_running() {
+  local id
+  id="$(dc ps -q "$1" 2>/dev/null | head -n1)"
+  [[ -n "$id" ]] && [[ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == "true" ]]
+}
+
+# Read a key from .env (last occurrence wins, quotes stripped).
+env_get() {
+  local key="$1"
+  [[ -f "$ENV_FILE" ]] || return 0
+  grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*$//'
+}
+
+# ---------------------------------------------------------------------------
+# 1. Prerequisites
+# ---------------------------------------------------------------------------
+check_prereqs() {
+  step "Checking prerequisites"
+
+  [[ -f "$COMPOSE_FILE" ]] || die "$COMPOSE_FILE not found. Run this from the repo root."
+  command -v git >/dev/null    || die "git is not installed."
+  command -v docker >/dev/null || die "Docker is not installed: https://docs.docker.com/engine/install/"
+  command -v curl >/dev/null   || die "curl is not installed."
+
+  if ! docker info >/dev/null 2>&1; then
+    if [[ "$(uname -s)" == "Linux" ]] && ! groups | grep -qw docker && [[ $EUID -ne 0 ]]; then
+      die "Cannot talk to the Docker daemon. Add yourself to the docker group:
+       sudo usermod -aG docker \$USER && newgrp docker
+     or start the daemon: sudo systemctl start docker"
+    fi
+    die "Docker daemon is not running. Start Docker and re-run."
+  fi
+  ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+
+  detect_compose
+  ok "Compose: ${COMPOSE[0]}${COMPOSE[1]:+ ${COMPOSE[1]}}"
+
+  # Disk space where Docker stores data (fall back to repo dir).
+  local docker_root avail_kb avail_gb
+  docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  [[ -d "$docker_root" ]] || docker_root="$ROOT_DIR"
+  avail_kb="$(df -Pk "$docker_root" 2>/dev/null | awk 'NR==2{print $4}')"
+  avail_gb=$(( ${avail_kb:-0} / 1024 / 1024 ))
+  if (( avail_gb < MIN_DISK_GB )); then
+    if (( FORCE )); then
+      warn "Only ${avail_gb} GB free at $docker_root (need ~${MIN_DISK_GB} GB); continuing because of --force"
+    else
+      die "Only ${avail_gb} GB free at $docker_root; the build needs ~${MIN_DISK_GB} GB.
+     Free space (e.g. 'docker system prune') or re-run with --force."
+    fi
+  else
+    ok "Disk: ${avail_gb} GB free"
+  fi
+
+  # RAM (Linux only; macOS/WSL users rely on Docker Desktop settings).
+  if [[ -r /proc/meminfo ]]; then
+    local mem_gb
+    mem_gb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))
+    if (( mem_gb < MIN_RAM_GB )); then
+      warn "Only ${mem_gb} GB RAM; frontend builds may be killed (need ~${MIN_RAM_GB} GB)"
+    else
+      ok "RAM: ${mem_gb} GB"
+    fi
+  fi
+
+  # Ports, ignoring ones already held by this project's containers.
+  local ours busy=()
+  ours="$(dc ps --format '{{.Ports}}' 2>/dev/null || true)"
+  for p in "${PORTS[@]}"; do
+    if grep -qE "(0\.0\.0\.0|\[::\]|:::?):${p}->" <<<"$ours"; then continue; fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/${p}") 2>/dev/null; then busy+=("$p"); fi
+  done
+  if (( ${#busy[@]} )); then
+    die "Port(s) ${busy[*]} already in use. Stop whatever is listening there (e.g. 'sudo ss -ltnp | grep :80')."
+  fi
+  ok "Ports ${PORTS[*]} are free"
+
+  # SELinux: compose mounts already use :z, just inform.
+  if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce)" == "Enforcing" ]]; then
+    ok "SELinux enforcing (volume mounts are relabelled with :z)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 2. .env
+# ---------------------------------------------------------------------------
+rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-24}"; }
+
+ensure_env() {
+  step "Checking $ENV_FILE"
+  if [[ ! -f "$ENV_FILE" ]]; then
+    local db_pass; db_pass="$(rand 24)"
+    cat >"$ENV_FILE" <<EOF
+# Generated by setup-dev.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Local development only.
+PYTHONUNBUFFERED=True
+DJANGO_DEBUG=True
+SECRET_KEY=$(rand 50)
+
+# Django DB settings (must match the POSTGRES_* values below)
+SQL_ENGINE=django.db.backends.postgresql
+SQL_HOST=db
+SQL_PORT=5432
+SQL_DATABASE=esimcloud_db
+SQL_USER=esim
+SQL_PASSWORD=${db_pass}
+
+# Postgres container
+POSTGRES_DB=esimcloud_db
+POSTGRES_USER=esim
+POSTGRES_PASSWORD=${db_pass}
+
+# MySQL (only if you switch the db service to MySQL)
+MYSQL_DATABASE=esimcloud_db
+MYSQL_USER=esim
+MYSQL_PASSWORD=${db_pass}
+MYSQL_ROOT_PASSWORD=$(rand 24)
+TAG_MYSQL=8.0
+
+TAG_REDIS=alpine3.11
+GUNICORN_WORKERS=2
+CELERY_WORKERS=2
+
+EDA_PUBLIC_URL=http://localhost/eda
+ARDUINO_BASE_HREF=/arduino/
+POST_ACTIVATE_REDIRECT_URL=http://localhost/
+
+# Optional integrations (leave empty to disable)
+SOCIAL_AUTH_GOOGLE_OAUTH2_KEY=
+SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET=
+GOOGLE_OAUTH_REDIRECT_URI=http://localhost/api/auth/google-callback
+EMAIL_HOST=smtp.gmail.com
+EMAIL_HOST_USER=
+EMAIL_HOST_PASSWORD=
+EMAIL_PORT=587
+EMAIL_USE_TLS=True
+GEMINI_API_KEY=
+EOF
+    chmod 600 "$ENV_FILE"
+    ok "Created $ENV_FILE with random DB passwords"
+  else
+    ok "$ENV_FILE exists, keeping it"
+  fi
+
+  local missing=()
+  for k in SQL_ENGINE SQL_HOST SQL_DATABASE SQL_USER SQL_PASSWORD POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD TAG_REDIS EDA_PUBLIC_URL; do
+    [[ -n "$(env_get "$k")" ]] || missing+=("$k")
+  done
+  (( ${#missing[@]} == 0 )) || die "$ENV_FILE is missing: ${missing[*]}. Delete it to regenerate, or add them."
+
+  if [[ "$(env_get SQL_USER)" != "$(env_get POSTGRES_USER)" || "$(env_get SQL_PASSWORD)" != "$(env_get POSTGRES_PASSWORD)" ]]; then
+    warn "SQL_USER/SQL_PASSWORD differ from POSTGRES_USER/POSTGRES_PASSWORD; Django may fail to connect"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 3. Directories and static assets
+# ---------------------------------------------------------------------------
+prepare_dirs() {
+  step "Preparing local directories"
+  mkdir -p esim-cloud-backend/file_storage postgres_data redis_data
+  if [[ -d esim-cloud-backend/workflowAPI/fixtures/circuit_images_esim ]]; then
+    cp -rn esim-cloud-backend/workflowAPI/fixtures/circuit_images_esim esim-cloud-backend/file_storage/ 2>/dev/null || true
+    ok "Gallery images copied to file_storage"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 4. Build
+# ---------------------------------------------------------------------------
+build_images() {
+  step "Building containers (first run compiles ngspice/iverilog/NVC; expect 15-40 min)"
+  export DOCKER_CLIENT_TIMEOUT=300 COMPOSE_HTTP_TIMEOUT=300
+  dc build
+  ok "Images built"
+}
+
+# ---------------------------------------------------------------------------
+# 5. Database
+# ---------------------------------------------------------------------------
+wait_for_db() {
+  step "Starting Postgres and Redis"
+  dc up -d db redis
+  local user db waited=0
+  user="$(env_get POSTGRES_USER)"; db="$(env_get POSTGRES_DB)"
+  printf '  waiting for Postgres'
+  until dc exec -T db pg_isready -q -U "$user" -d "$db" >/dev/null 2>&1; do
+    if ! is_running db; then
+      echo
+      dc logs --tail 30 db || true
+      die "Postgres container exited. If postgres_data was created by another Postgres major
+     version (e.g. 13 on master vs 18 on develop), run: ./setup-dev.sh --reset"
+    fi
+    if (( waited >= DB_WAIT_SECS )); then
+      echo; dc logs --tail 30 db || true
+      die "Postgres not ready after ${DB_WAIT_SECS}s"
+    fi
+    printf '.'; sleep 3; waited=$((waited + 3))
+  done
+  echo; ok "Postgres is ready"
+}
+
+manage() { dc run --rm --no-deps -T django python manage.py "$@"; }
+
+migrate_and_seed() {
+  step "Applying migrations"
+  # Some apps' migrations are generated rather than committed (see
+  # esim-cloud-backend/migrations.sh), so mirror that before migrating.
+  local apps=(authAPI workflowAPI publishAPI libAPI saveAPI simulationAPI ltiAPI)
+  manage makemigrations "${apps[@]}" >/dev/null
+  manage makemigrations >/dev/null
+  manage migrate --noinput
+  ok "Database schema up to date"
+
+  step "Collecting static files"
+  manage collectstatic --noinput >/dev/null
+  ok "Static files collected"
+
+  step "Seeding data"
+  local seeded
+  seeded="$(manage shell -c "from django.contrib.auth import get_user_model as g; print(g().objects.filter(username='${ADMIN_USER}').exists())" 2>/dev/null | tail -n1 | tr -d '\r')"
+  if [[ "$seeded" == "True" ]]; then
+    ok "Already seeded (user '${ADMIN_USER}' exists); skipping"
+    return
+  fi
+  manage loaddata initial_setup
+  manage createsuperuser_noinput --username="$ADMIN_USER" --password="$ADMIN_PASS"
+  echo "  loading KiCad symbol libraries (takes a few minutes)"
+  manage load_default_libs --username="$ADMIN_USER" --location=kicad-symbols/default/ --default
+  manage load_default_libs --username="$ADMIN_USER" --location=kicad-symbols/additional/
+  manage loaddata gallery_setup
+  ok "Seeded: admin user, component libraries, gallery"
+}
+
+# ---------------------------------------------------------------------------
+# 6. Start and wait
+# ---------------------------------------------------------------------------
+wait_http() {
+  local name="$1" url="$2" timeout="$3" service="$4" waited=0
+  printf '  waiting for %s (%s)' "$name" "$url"
+  until curl -fsS -o /dev/null --max-time 5 "$url"; do
+    if ! is_running "$service"; then
+      echo; dc logs --tail 40 "$service" || true
+      die "$service container stopped. See logs above (./setup-dev.sh --logs $service)."
+    fi
+    if (( waited >= timeout )); then
+      echo; dc logs --tail 40 "$service" || true
+      die "$name did not answer within ${timeout}s"
+    fi
+    printf '.'; sleep 5; waited=$((waited + 5))
+  done
+  echo; ok "$name is up"
+}
+
+start_stack() {
+  step "Starting the full stack"
+  dc up -d
+  wait_http "Django API"       "http://localhost:8000/api/docs" "$BACKEND_WAIT_SECS"  django
+  echo "  frontends run 'npm install' on first start; this can take 10+ minutes"
+  wait_http "eSim frontend"    "http://localhost/eda/"           "$FRONTEND_WAIT_SECS" eda-frontend
+  wait_http "Arduino frontend" "http://localhost/arduino/"       "$FRONTEND_WAIT_SECS" arduino-frontend
+}
+
+print_summary() {
+  cat <<EOF
+
+${C_GRN}eSim-Cloud is running.${C_OFF}
+
+  eSim schematic editor  http://localhost/eda/
+  Arduino on Cloud       http://localhost/arduino/
+  API docs (Swagger)     http://localhost/api/docs
+  Django admin           http://localhost/admin/   (${ADMIN_USER} / ${ADMIN_PASS})
+
+  ./setup-dev.sh --test-only   run the test suites
+  ./setup-dev.sh --logs django follow a service's logs
+  ./setup-dev.sh --down        stop everything (data is kept)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# 7. Tests
+# ---------------------------------------------------------------------------
+run_tests() {
+  local failed=()
+
+  step "Backend tests (manage.py test)"
+  if dc exec -T django python manage.py test --noinput; then ok "Backend tests passed"; else failed+=(backend); fi
+
+  step "eSim frontend tests (Jest)"
+  if dc exec -T -e CI=true eda-frontend npm test -- --watchAll=false; then ok "Frontend tests passed"; else failed+=(eda-frontend); fi
+
+  if (( ${#failed[@]} )); then
+    die "Failing suites: ${failed[*]}"
+  fi
+  ok "All test suites passed"
+}
+
+ensure_running() {
+  for s in django eda-frontend; do
+    is_running "$s" || die "$s is not running. Run ./setup-dev.sh first."
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Reset
+# ---------------------------------------------------------------------------
+reset_data() {
+  printf '\n%sWARNING:%s this permanently deletes your local database and Redis data\n' "$C_RED" "$C_OFF"
+  echo "(postgres_data/, redis_data/, mysql_data/, esim-cloud-backend/file_storage/)."
+  if (( ! ASSUME_YES )); then
+    read -r -p "Type 'yes' to continue: " answer
+    [[ "$answer" == "yes" ]] || die "Aborted."
+  fi
+  dc down --remove-orphans || true
+  # Data dirs are owned by container users; delete them from inside a container.
+  docker run --rm -v "$ROOT_DIR:/w:z" alpine:3 sh -c \
+    'rm -rf /w/postgres_data /w/redis_data /w/mysql_data /w/esim-cloud-backend/file_storage'
+  ok "Local data removed"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+case "$ACTION" in
+  status)
+    detect_compose; dc ps; print_summary ;;
+  logs)
+    detect_compose; dc logs -f --tail 100 ${LOG_SERVICE:+"$LOG_SERVICE"} ;;
+  down)
+    detect_compose; step "Stopping the stack"; dc down; ok "Stopped (data kept)" ;;
+  test)
+    detect_compose; ensure_running; run_tests ;;
+  reset|up)
+    check_prereqs
+    ensure_env
+    if [[ "$ACTION" == "reset" ]]; then reset_data; fi
+    prepare_dirs
+    build_images
+    wait_for_db
+    migrate_and_seed
+    start_stack
+    print_summary
+    if (( RUN_TESTS )); then run_tests; fi
+    ;;
+esac
