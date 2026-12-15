@@ -66,19 +66,22 @@ export const saveSchematic = (title, description, xml, base64, newBranch = false
     config.headers.Authorization = `Token ${token}`
   }
   if (!newBranch) {
-    console.log('New Version not Branch')
     body.version = randomstring.generate({
       length: 20
     })
     if (schSave.isSaved && !ltiExists) {
       //  Updating saved schemaic
       body.save_id = schSave.details.save_id
-      body.branch = decodeURI(window.location.href.split('branch=')[1])
-      console.log(window.location.href.split('branch=')[1])
+      const hashIndex = window.location.href.indexOf('#')
+      const searchString = hashIndex !== -1
+        ? window.location.href.slice(hashIndex).split('?')[1]
+        : window.location.href.split('?')[1]
+      const query = searchString ? queryString.parse(searchString) : {}
+      body.branch = query.branch ? decodeURI(query.branch) : 'master'
       api
         .post('save', queryString.stringify(body), config)
         .then((res) => {
-          if (!res.data.duplicate) { setVersions(res.data.version, false, null) }
+          setVersions(res.data.version, false, null)
           dispatch({
             type: actions.SET_SCH_SAVED,
             payload: res.data
@@ -104,7 +107,6 @@ export const saveSchematic = (title, description, xml, base64, newBranch = false
         })
     }
   } else {
-    console.log('New Branch not Version')
     let flag = 0
     for (let i = 0; i < versions.length; i++) {
       if (branchName === versions[i][0]) { flag = 1 }
@@ -155,8 +157,6 @@ export const saveToGallery = (title, description, xml, base64) => (dispatch, get
   if (token) {
     config.headers.Authorization = `Token ${token}`
   }
-  console.log(token)
-  console.log(config)
 
   const libraries = []
   getState().schematicEditorReducer.libraries.forEach(e => { libraries.push(e.id) })
@@ -168,14 +168,11 @@ export const saveToGallery = (title, description, xml, base64) => (dispatch, get
     esim_libraries: JSON.stringify([...libraries]),
     save_id: 'gallery' + uuidv4()
   }
-  console.log('successfully saved to gallery')
-  console.log(body)
 
   api
     .post('save/gallery/' + body.save_id, queryString.stringify(body), config)
     .then(
       (res) => {
-        console.log(res)
       }
     )
     .catch((err) => { console.error(err) })
@@ -232,7 +229,6 @@ export const fetchGallerySchematic = (Id) => (dispatch, getState) => {
 
   api.get('save/gallery/' + Id, config)
     .then((res) => {
-      console.log(res.data)
       const data = res.data
       dispatch(setTitle('* ' + data.name))
       dispatch(setSchTitle(data.name))

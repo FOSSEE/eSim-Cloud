@@ -7,7 +7,7 @@ export const loadUser = () => (dispatch, getState) => {
   dispatch({ type: actions.USER_LOADING })
 
   // Get token from localstorage and dispatch LOGIN_SUCCESSFUL
-  const token = localStorage.getItem('esim_token')
+  const token = localStorage.getItem('esim_auth_token')
   const userId = localStorage.getItem('user_id')
   if (token) {
     dispatch({
@@ -70,7 +70,7 @@ export const loadUser = () => (dispatch, getState) => {
 // Api call for maintaining user login state throughout the application without excess actions
 export const loadMinUser = () => (dispatch) => {
   // Get token from localstorage and dispatch LOGIN_SUCCESSFUL
-  const token = localStorage.getItem('esim_token')
+  const token = localStorage.getItem('esim_auth_token')
   const userId = localStorage.getItem('user_id')
   if (token) {
     dispatch({
@@ -141,6 +141,7 @@ export const login = (username, password, toUrl) => {
     api.post('auth/user/token/', body)
       .then((res) => {
         if (res.status === 200) {
+          console.log('[AuthActions] Login success, token received:', res.data)
           dispatch({
             type: actions.LOGIN_SUCCESSFUL,
             payload: {
@@ -156,7 +157,7 @@ export const login = (username, password, toUrl) => {
           } else {
             if (process.env.NODE_ENV === 'development') {
               localStorage.setItem('ard_redurl', '')
-              window.location.href = toUrl + '?token=' + localStorage.getItem('esim_token')
+              window.location.href = toUrl + '?token=' + localStorage.getItem('esim_auth_token')
             } else {
               window.open(toUrl, '_self')
               localStorage.setItem('ard_redurl', '')
@@ -207,10 +208,13 @@ export const signUp = (email, username, password, history) => (dispatch) => {
   api.post('auth/users/', body, config)
     .then((res) => {
       if (res.status === 200 || res.status === 201) {
+        if (res.data && res.data.otp) {
+          alert('OTP code is: ' + res.data.otp)
+        }
         dispatch({
           type: actions.SIGNUP_SUCCESSFUL,
           payload: {
-            data: 'Successfully Signed Up! A verification link has been sent to your email account.'
+            data: 'Successfully Signed Up! A 6-digit OTP code has been sent to your email account.'
           }
         })
         // history.push('/login')
@@ -259,6 +263,7 @@ export const logout = (history) => (dispatch, getState) => {
               user: res.data
             }
           })
+          localStorage.removeItem('esim_auth_token')
           history.push('/login')
         }
       }
@@ -447,4 +452,41 @@ export const fetchRole = () => (dispatch, getState) => {
         }
       })
     }).catch(() => { console.log('Error') })
+}
+
+export const verifyOtp = (email, otp, history) => (dispatch) => {
+  const body = {
+    token: otp,
+    email: email
+  }
+  const config = {
+    headers: {
+      'Content-Type': 'application/json'
+    }
+  }
+
+  api.post('auth/users/activation/', body, config)
+    .then((res) => {
+      if (res.status === 200 || res.status === 204) {
+        dispatch({
+          type: actions.SIGNUP_SUCCESSFUL,
+          payload: {
+            data: 'Account successfully verified! Redirecting to login...'
+          }
+        })
+        setTimeout(() => {
+          history.push('/login')
+        }, 1500)
+      }
+    })
+    .catch((err) => {
+      var res = err.response
+      const errMsg = res && res.data && res.data.token ? res.data.token[0] : 'Invalid OTP code.'
+      dispatch({
+        type: actions.SIGNUP_FAILED,
+        payload: {
+          data: errMsg
+        }
+      })
+    })
 }

@@ -1,12 +1,7 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useCallback } from 'react'
 import PropTypes from 'prop-types'
 import {
-  Slide,
   Button,
-  Dialog,
-  AppBar,
-  Toolbar,
-  IconButton,
   Typography,
   Grid,
   TextField,
@@ -24,18 +19,27 @@ import {
   InputLabel
 } from '@material-ui/core'
 import { makeStyles } from '@material-ui/core/styles'
-import CloseIcon from '@material-ui/icons/Close'
 import { useSelector } from 'react-redux'
 import api from '../../utils/Api'
 import queryString from 'query-string'
 
 import Graph from './Graph'
+import { buildSignalLookup, evaluateExpressionSeries, compileExpression, ExpressionError } from '../../utils/expressionEvaluator'
+import { GetProbeNodes } from '../SchematicEditor/Helper/ToolbarTools'
 
 const FileSaver = require('file-saver')
 
-const Transition = React.forwardRef(function Transition (props, ref) {
-  return <Slide direction="up" ref={ref} {...props} />
-})
+const defaultColors = [
+  '#e41a1c', // red
+  '#377eb8', // blue
+  '#4daf4a', // green
+  '#984ea3', // purple
+  '#ff7f00', // orange
+  '#a65628', // brown
+  '#f781bf', // pink
+  '#999999', // grey
+  '#4be3e3' // cyan
+]
 
 const useStyles = makeStyles((theme) => ({
   appBar: {
@@ -47,20 +51,20 @@ const useStyles = makeStyles((theme) => ({
   },
   header: {
     padding: theme.spacing(5, 0, 6),
-    color: '#fff'
+    color: '#333'
   },
   paper: {
     padding: theme.spacing(2),
     textAlign: 'center',
-    backgroundColor: '#404040',
-    color: '#fff'
+    backgroundColor: '#fff',
+    color: '#333',
+    boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
   }
 }))
 // {details:{},title:''} simResults
 export default function SimulationScreen ({ open, close, isResult, taskId, simType = 'NgSpiceSimulator' }) {
   const classes = useStyles()
   const result = useSelector((state) => state.simulationReducer)
-  const stitle = useSelector((state) => state.saveSchematicReducer.title)
   const netlist = useSelector((state) => state.netlistReducer.netlist)
   const [xscale, setXScale] = React.useState('si')
   const [yscale, setYScale] = React.useState('si')
@@ -75,6 +79,15 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
   const [comparingSim, setComparingSim] = React.useState('')
   const [compare, setCompare] = React.useState(false)
   const [compareNetlist, setCompareNetlist] = React.useState(false)
+  const [isOverlapping, setIsOverlapping] = React.useState(false)
+  const [visibleSignals, setVisibleSignals] = React.useState({})
+  const [showSignalsBar, setShowSignalsBar] = React.useState(true)
+  const [showPeaks, setShowPeaks] = React.useState(false)
+  const [computedExpressions, setComputedExpressions] = React.useState([])
+  const [expressionDraft, setExpressionDraft] = React.useState('')
+  const [expressionDraftError, setExpressionDraftError] = React.useState('')
+  const [expressionNameDraft, setExpressionNameDraft] = React.useState('')
+  const [showExpressionPanel, setShowExpressionPanel] = React.useState(false)
   const precisionArr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   const scalesNonGraph = []
   const scalesNonGraphCompare = []
@@ -102,7 +115,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     if (open) {
       const url = queryString.parse(window.location.href.split('editor?')[1])
       let getUrl = ''
-      const token = localStorage.getItem('esim_token')
+      const token = localStorage.getItem('esim_auth_token')
       const config = {
         headers: {
           'Content-Type': 'application/json'
@@ -281,12 +294,126 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     }
     return ['notDecimal', 0]
   }
+  const [filteredGraph, setFilteredGraph] = React.useState(null)
+
+  // Single source of truth for 'the graph result we should read from'.
+  // ngspice's raw output sometimes repeats the x-axis label (e.g. 'time')
+  // as if it were its own plotted signal - Graph.js already guards against
+  // drawing it as a line (`if (labels[0] === labels[i + 1]) continue`), but
+  // that guard only lived inside chart-drawing, so the duplicate still
+  // leaked into the signal-picker lists and could be referenced (as
+  // meaningless time-vs-time) inside a computed expression. Every place
+  // that reads the current graph result goes through this function so the
+  // duplicate is filtered out exactly once, everywhere, rather than
+  // patched separately in each consumer.
+  const getEffectiveGraphData = useCallback(() => {
+    const raw = filteredGraph || result.graph
+    if (!raw || !raw.labels) return raw
+
+    const labels = [raw.labels[0]]
+    const yPoints = []
+    const probeColors = {}
+    let nextIndex = 1
+
+    for (let i = 1; i < raw.labels.length; i++) {
+      if (raw.labels[i] === raw.labels[0]) continue // skip duplicate x-axis entry
+      labels.push(raw.labels[i])
+      yPoints.push(raw.y_points[i - 1])
+      if (raw.probeColors && raw.probeColors[i]) {
+        probeColors[nextIndex] = raw.probeColors[i]
+      }
+      nextIndex++
+    }
+
+    return { ...raw, labels, y_points: yPoints, probeColors }
+  }, [filteredGraph, result.graph])
+
   useEffect(() => {
     if (isResult === true) {
       let g, val, idx
       if (result.graph !== {} && result.isGraph !== 'false') {
         g = 1
         setScales(g, val, idx, null, null, result.graph)
+
+        // --- Probe filtering ---
+        try {
+          const { voltageProbes, currentProbes } = GetProbeNodes()
+          const hasProbes = voltageProbes.length > 0 || currentProbes.length > 0
+
+          if (hasProbes && result.graph && result.graph.labels) {
+            const labels = result.graph.labels
+            const probeColors = {}
+
+            // Build new label and y_point arrays directly
+            const filteredLabels = [labels[0]] // always keep x-axis (index 0 = time/freq label)
+            const filteredYPoints = []
+            let nextIndex = 1
+
+            voltageProbes.forEach(p => {
+              if (!p.nodeLabel) return
+              let found = false
+              labels.forEach((lbl, i) => {
+                if (i === 0) return
+                // ngspice labels look like "v(com.1)" or "v(0)" — match flexibly
+                const normalizedLbl = lbl.toLowerCase().replace(/[().]/g, '')
+                const normalizedNode = String(p.nodeLabel).toLowerCase().replace(/[().]/g, '')
+                if (normalizedLbl.includes(normalizedNode)) {
+                  filteredLabels.push(p.probeLabel || lbl)
+                  filteredYPoints.push(result.graph.y_points[i - 1])
+                  probeColors[nextIndex] = p.color
+                  nextIndex++
+                  found = true
+                }
+              })
+              if (!found) {
+                // If backend didn't return this node (like node 0 / GND), assume it is 0
+                filteredLabels.push(p.probeLabel || `v(${p.nodeLabel})`)
+                filteredYPoints.push(new Array(result.graph.x_points.length).fill(0))
+                probeColors[nextIndex] = p.color || '#00e676'
+                nextIndex++
+              }
+            })
+
+            currentProbes.forEach(p => {
+              if (!p.branch) return
+              let found = false
+              labels.forEach((lbl, i) => {
+                if (i === 0) return
+                const normalizedLbl = lbl.toLowerCase()
+                const normalizedBranch = String(p.branch).toLowerCase()
+                if (normalizedLbl.includes(normalizedBranch) && normalizedLbl.includes('#branch')) {
+                  filteredLabels.push(p.probeLabel || lbl)
+                  filteredYPoints.push(result.graph.y_points[i - 1])
+                  probeColors[nextIndex] = p.color
+                  nextIndex++
+                  found = true
+                }
+              })
+              if (!found) {
+                filteredLabels.push(p.probeLabel || `i(${p.branch})`)
+                filteredYPoints.push(new Array(result.graph.x_points.length).fill(0))
+                probeColors[nextIndex] = p.color || '#ff9100'
+                nextIndex++
+              }
+            })
+
+            if (filteredLabels.length > 1) {
+              setFilteredGraph({
+                labels: filteredLabels,
+                x_points: result.graph.x_points,
+                y_points: filteredYPoints,
+                probeColors
+              })
+            } else {
+              setFilteredGraph(null) // No matched probes — show all
+            }
+          } else {
+            setFilteredGraph(null) // No probes placed — show all
+          }
+        } catch (e) {
+          setFilteredGraph(null)
+        }
+        // --- End probe filtering ---
       } else {
         g = 0
         addScalesNonGraph(g, result.text, exactDecimalArray, scalesNonGraph, setScalesNonGraph, setExactDecimal)
@@ -294,6 +421,146 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     }
     // eslint-disable-next-line
   }, [isResult])
+
+  const getSignalsList = () => {
+    const graphData = getEffectiveGraphData()
+    if (!graphData || !graphData.labels) return []
+
+    const list = []
+    for (let i = 1; i < graphData.labels.length; i++) {
+      const name = graphData.labels[i]
+      const color = graphData.probeColors && graphData.probeColors[i]
+        ? graphData.probeColors[i]
+        : defaultColors[(i - 1) % defaultColors.length]
+      list.push({
+        name,
+        color,
+        index: i
+      })
+    }
+    return list
+  }
+
+  const toggleSignal = (name) => {
+    setVisibleSignals((prev) => ({
+      ...prev,
+      [name]: prev[name] === false
+    }))
+  }
+
+  // Resolves every saved computed expression against a given graph result.
+  // Returns { resolved: [{id, label, color, data}], errors: {id: message} } -
+  // an expression that fails (e.g. references a signal that no longer
+  // exists after a re-simulation) shows up in `errors` and is simply
+  // omitted from `resolved`; it never throws out of this function, and
+  // never affects any other expression or the real probed signals.
+  const resolveComputedExpressions = (graphData) => {
+    const resolved = []
+    const errors = {}
+    if (!graphData || !graphData.labels || !graphData.x_points) {
+      return { resolved, errors }
+    }
+    const lookup = buildSignalLookup(graphData.labels, graphData.y_points)
+    const expectedLength = graphData.x_points.length
+    computedExpressions.forEach((expr, idx) => {
+      try {
+        const data = evaluateExpressionSeries(expr.expression, lookup, expectedLength)
+        resolved.push({
+          id: expr.id,
+          label: expr.expression.replace(/[{}]/g, ''),
+          color: defaultColors[(idx + 4) % defaultColors.length],
+          data
+        })
+      } catch (e) {
+        errors[expr.id] = e instanceof ExpressionError ? e.message : 'Failed to evaluate expression'
+      }
+    })
+    return { resolved, errors }
+  }
+
+  const handleAddExpression = () => {
+    const graphData = getEffectiveGraphData()
+    if (!graphData || !graphData.labels || !graphData.x_points) return
+    const lookup = buildSignalLookup(graphData.labels, graphData.y_points)
+    try {
+      compileExpression(expressionDraft, lookup, graphData.x_points.length)
+      setComputedExpressions((prev) => [
+        ...prev,
+        { id: `expr-${Date.now()}-${prev.length}`, expression: expressionDraft, visible: true, name: expressionNameDraft.trim() || null }
+      ])
+      setExpressionDraft('')
+      setExpressionDraftError('')
+      setExpressionNameDraft('')
+    } catch (e) {
+      setExpressionDraftError(e instanceof ExpressionError ? e.message : 'Invalid expression')
+    }
+  }
+
+  const handleRemoveExpression = (id) => {
+    setComputedExpressions((prev) => prev.filter((e) => e.id !== id))
+  }
+
+  const handleToggleExpressionVisibility = (id) => {
+    setComputedExpressions((prev) => prev.map((e) =>
+      e.id === id ? { ...e, visible: e.visible === false } : e
+    ))
+  }
+
+  const handleInsertSignal = (signalName) => {
+    setExpressionDraft((prev) => `${prev}{${signalName}}`)
+    setExpressionDraftError('')
+  }
+
+  const getFilteredGraphData = () => {
+    const graphData = getEffectiveGraphData()
+    if (!graphData || !graphData.labels) return null
+
+    const labels = [graphData.labels[0]]
+    const yPoints = []
+    const probeColors = {}
+    let nextIndex = 1
+
+    for (let i = 1; i < graphData.labels.length; i++) {
+      const name = graphData.labels[i]
+      if (visibleSignals[name] !== false) {
+        labels.push(name)
+        yPoints.push(graphData.y_points[i - 1])
+        const color = graphData.probeColors && graphData.probeColors[i]
+          ? graphData.probeColors[i]
+          : defaultColors[(i - 1) % defaultColors.length]
+        probeColors[nextIndex] = color
+        nextIndex++
+      }
+    }
+
+    const { resolved: computedResolved } = resolveComputedExpressions(graphData)
+    computedResolved.forEach((trace) => {
+      const exprState = computedExpressions.find((e) => e.id === trace.id)
+      if (exprState && exprState.visible === false) return
+      labels.push(trace.label)
+      yPoints.push(trace.data)
+      probeColors[nextIndex] = trace.color
+      nextIndex++
+    })
+
+    return {
+      labels,
+      x_points: graphData.x_points,
+      y_points: yPoints,
+      probeColors
+    }
+  }
+
+  React.useEffect(() => {
+    const graphData = getEffectiveGraphData()
+    if (graphData && graphData.labels && graphData.labels.length > 1) {
+      const initialVisible = {}
+      for (let i = 1; i < graphData.labels.length; i++) {
+        initialVisible[graphData.labels[i]] = true
+      }
+      setVisibleSignals(initialVisible)
+    }
+  }, [filteredGraph, result.graph, getEffectiveGraphData])
 
   // DO NOT CHANGE
   const addScalesNonGraph = (g, data, arr, scale, setScaleFunc, setStateFunc) => {
@@ -437,13 +704,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
       }
     }
   }
-  const handleXScale = (evt) => {
-    setXScale(evt.target.value)
-  }
 
-  const handleYScale = (evt) => {
-    setYScale(evt.target.value)
-  }
   const handlePrecision = (evt) => {
     setPrecision(evt.target.value)
   }
@@ -451,8 +712,15 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     setNotation(evt.target.value)
   }
   const generateCSV = () => {
+    // Export the same data the graph is actually showing - includes
+    // computed traces, respects Toggle Signals visibility, and is
+    // already de-duplicated of the raw 'time' artifact - rather than
+    // the untouched raw simulation result.
+    const graphData = getFilteredGraphData()
+    if (!graphData || !graphData.labels) return ''
+
     let headings = ''
-    result.graph.labels.forEach(label => {
+    graphData.labels.forEach(label => {
       headings = headings + label + ','
     })
 
@@ -460,10 +728,10 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     headings += '\n'
     let downloadString = ''
 
-    for (let x = 0; x < result.graph.x_points.length; x++) {
-      downloadString += result.graph.x_points[x]
-      for (let y = 0; y < result.graph.y_points.length; y++) {
-        downloadString = downloadString + ',' + result.graph.y_points[y][x]
+    for (let x = 0; x < graphData.x_points.length; x++) {
+      downloadString += graphData.x_points[x]
+      for (let y = 0; y < graphData.y_points.length; y++) {
+        downloadString = downloadString + ',' + graphData.y_points[y][x]
       }
       downloadString += '\n'
     }
@@ -478,449 +746,584 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
   }
 
   return (
-    <div>
-      <Dialog fullScreen open={open} onClose={close} TransitionComponent={Transition} PaperProps={{
-        style: {
-          backgroundColor: '#4d4d4d',
-          boxShadow: 'none'
-        }
-      }}>
-        <AppBar position="static" elevation={0} className={classes.appBar}>
-          <Toolbar variant="dense" style={{ backgroundColor: '#404040' }} >
-            <IconButton edge="start" color="inherit" onClick={close} aria-label="close">
-              <CloseIcon />
-            </IconButton>
-            <Typography variant="h6" className={classes.title}>
-              Simulation Result
-            </Typography>
-            <Button autoFocus color="inherit" onClick={close}>
-              close
-            </Button>
-          </Toolbar>
-        </AppBar>
-        <Container maxWidth="lg" className={classes.header}>
-          <Grid
-            container
-            spacing={3}
-            direction="row"
-            justify="center"
-            alignItems="center"
-          >
-            {/* Card to display simualtion result screen header */}
-            <Grid item xs={12} sm={12}>
-              <Paper className={classes.paper}>
-                <Typography variant="h2" align="center" gutterBottom>
-                  {result.title}
-                </Typography>
-                <Typography variant="h5" align="center" component="p" gutterBottom>
-                  Simulation Result for {stitle}
-                </Typography>
-              </Paper>
-            </Grid>
+    <div style={{ height: '100%', overflowY: 'auto' }}>
+      <Container maxWidth={false} className={classes.header} style={{ paddingLeft: '10px', paddingRight: '10px' }}>
+        <Grid
+          container
+          spacing={3}
+          direction="row"
+          justify="center"
+          alignItems="center"
+        >
+          {/* Card to display simualtion result screen header removed */}
 
-            {/* Display graph result */}
-            {isResult === true
-              ? <>
-                {
+          {/* Display graph result */}
+          {isResult === true
+            ? <>
+              {
 
-                  (result.graph !== {} && result.isGraph === 'true')
-                    ? <Grid item xs={12} sm={12}>
-                      <Paper className={classes.paper}>
-                        <Typography variant="h4" align="center" gutterBottom>
-                          GRAPH OUTPUT
-                        </Typography>
-                        <div style={{ padding: '15px 10px 10px 10px', margin: '20px 0px', backgroundColor: 'white', borderRadius: '5px' }}>
-                          <TextField
-                            style={{ width: '20%' }}
-                            id="xscale"
-                            size='small'
-                            variant="outlined"
-                            select
-                            label="Select X Axis Scale"
-                            value={xscale}
-                            onChange={handleXScale}
-                            SelectProps={{
-                              native: true
-                            }}
-                          >
-                            <option value='G'>
-                              Giga (G)
-                            </option>
-                            <option value='M'>
-                              Mega (MEG)
-                            </option>
-                            <option value='K'>
-                              Kilo (K)
-                            </option>
-                            <option value='si'>
-                              SI UNIT
-                            </option>
-
-                            <option value='m'>
-                              Milli (m)
-                            </option>
-                            <option value='u'>
-                              Micro (u)
-                            </option>
-                            <option value='n'>
-                              Nano (n)
-                            </option>
-                            <option value='p'>
-                              Pico (p)
-                            </option>
-
-                          </TextField>
-                          <TextField
-                            style={{ width: '20%', marginLeft: '10px' }}
-                            id="yscale"
-                            size='small'
-                            variant="outlined"
-                            select
-                            label="Select Y Axis Scale"
-                            value={yscale}
-                            onChange={handleYScale}
-                            SelectProps={{
-                              native: true
-                            }}
-                          >
-                            <option value='G'>
-                              Giga (G)
-                            </option>
-                            <option value='M'>
-                              Mega (MEG)
-                            </option>
-                            <option value='K'>
-                              Kilo (K)
-                            </option>
-                            <option value='si'>
-                              SI UNIT
-                            </option>
-
-                            <option value='m'>
-                              Milli (m)
-                            </option>
-                            <option value='u'>
-                              Micro (u)
-                            </option>
-                            <option value='n'>
-                              Nano (n)
-                            </option>
-                            <option value='p'>
-                              Pico (p)
-                            </option>
-
-                          </TextField>
-
-                          <TextField
-                            style={{ width: '20%', marginLeft: '10px' }}
-                            id="precision"
-                            size='small'
-                            variant="outlined"
-                            select
-                            label="Select Precision"
-                            value={precision}
-                            onChange={handlePrecision}
-                            SelectProps={{
-                              native: true
-                            }}
-                          >
-                            {
-                              precisionArr.map((d, i) => {
-                                return (
-                                  <option key={i} value={d}>
-                                    {d}
-                                  </option>
-                                )
-                              })
-                            }
-
-                          </TextField>
-                          {history && <FormControl variant="outlined" size='small' style={{ marginLeft: '1%' }} className={classes.formControl}>
-                            <InputLabel htmlFor="outlined-age-native-simple">Compare simulation</InputLabel>
-                            <Select
-                              labelId="select-simulation-history"
-                              id="select-sim"
-                              value={historyId}
-                              style={{ minWidth: '300px' }}
-                              onChange={handleChangeSim}
-                              label="Compare simulation"
-                              className={classes.selectEmpty}
+                (result.graph !== {} && result.isGraph === 'true')
+                  ? <Grid item xs={12} sm={12}>
+                    <Paper className={classes.paper}>
+                      {result.isGraph === 'true' && !compare && (
+                        <div style={{ marginBottom: '15px' }}>
+                          {!showSignalsBar ? (
+                            <div
+                              onClick={() => setShowSignalsBar(true)}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                backgroundColor: '#f0f2f5',
+                                padding: '10px 16px',
+                                borderRadius: '4px',
+                                border: '1px solid #dcdcdc',
+                                cursor: 'pointer',
+                                userSelect: 'none',
+                                transition: 'background-color 0.2s'
+                              }}
+                              onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#e4e6eb' }}
+                              onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = '#f0f2f5' }}
                             >
-                              <MenuItem value="">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 'bold', color: '#4b5563', fontSize: '13px' }}>
+                                <span style={{ fontSize: '10px', transform: 'scale(0.85)', display: 'inline-block' }}>▶</span>
+                                <span>Toggle Signals</span>
+                              </div>
+                              <div style={{ fontSize: '12px', color: '#6b7280', fontWeight: '500' }}>
+                                {getSignalsList().filter(sig => visibleSignals[sig.name] === false).length} hidden
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{
+                              backgroundColor: '#f0f2f5',
+                              padding: '12px 16px',
+                              borderRadius: '4px',
+                              border: '1px solid #dcdcdc',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '12px'
+                            }}>
+                              <div style={{
+                                display: 'flex',
+                                alignItems: 'flex-start',
+                                gap: '12px'
+                              }}>
+                                <div
+                                  onClick={() => setShowSignalsBar(false)}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    fontWeight: 'bold',
+                                    color: '#4b5563',
+                                    fontSize: '13px',
+                                    cursor: 'pointer',
+                                    userSelect: 'none',
+                                    marginTop: '5px',
+                                    whiteSpace: 'nowrap'
+                                  }}
+                                  onMouseEnter={(e) => { e.currentTarget.style.color = '#111827' }}
+                                  onMouseLeave={(e) => { e.currentTarget.style.color = '#4b5563' }}
+                                >
+                                  <span style={{ fontSize: '10px', transform: 'scale(0.85)', display: 'inline-block' }}>▼</span>
+                                  <span>Toggle Signals:</span>
+                                </div>
+
+                                <div style={{
+                                  display: 'flex',
+                                  flexWrap: 'wrap',
+                                  gap: '8px 12px',
+                                  flex: 1
+                                }}>
+                                  {getSignalsList().map((sig) => {
+                                    const isChecked = visibleSignals[sig.name] !== false
+                                    const color = sig.color
+                                    return (
+                                      <label
+                                        key={sig.name}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '6px',
+                                          padding: '3px 8px',
+                                          borderRadius: '4px',
+                                          backgroundColor: '#e4e6eb',
+                                          cursor: 'pointer',
+                                          userSelect: 'none',
+                                          fontSize: '11px',
+                                          fontWeight: 'bold',
+                                          color: color,
+                                          border: '1px solid #cbd5e1',
+                                          transition: 'background-color 0.2s',
+                                          boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
+                                        }}
+                                        onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#d8dadf' }}
+                                        onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = '#e4e6eb' }}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => toggleSignal(sig.name)}
+                                          style={{
+                                            cursor: 'pointer',
+                                            accentColor: color,
+                                            width: '13px',
+                                            height: '13px',
+                                            margin: 0
+                                          }}
+                                        />
+                                        <span>{sig.name}</span>
+                                      </label>
+                                    )
+                                  })}
+                                  {computedExpressions.map((expr, idx) => {
+                                    const isChecked = expr.visible !== false
+                                    const color = defaultColors[(idx + 4) % defaultColors.length]
+                                    const displayName = expr.name || expr.expression.replace(/[{}]/g, '')
+                                    return (
+                                      <label
+                                        key={expr.id}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '6px',
+                                          padding: '3px 8px',
+                                          borderRadius: '4px',
+                                          backgroundColor: '#e4e6eb',
+                                          cursor: 'pointer',
+                                          userSelect: 'none',
+                                          fontSize: '11px',
+                                          fontWeight: 'bold',
+                                          color: color,
+                                          border: '1px dashed #cbd5e1',
+                                          transition: 'background-color 0.2s',
+                                          boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
+                                        }}
+                                        onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#d8dadf' }}
+                                        onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = '#e4e6eb' }}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => handleToggleExpressionVisibility(expr.id)}
+                                          style={{
+                                            cursor: 'pointer',
+                                            accentColor: color,
+                                            width: '13px',
+                                            height: '13px',
+                                            margin: 0
+                                          }}
+                                        />
+                                        <span>{displayName}</span>
+                                      </label>
+                                    )
+                                  })}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {result.isGraph === 'true' && !compare && (
+                        <div style={{ marginBottom: '15px', backgroundColor: '#f0f2f5', padding: '12px 16px', borderRadius: '4px', border: '1px solid #dcdcdc' }}>
+                          <div
+                            onClick={() => setShowExpressionPanel(!showExpressionPanel)}
+                            style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 'bold', color: '#4b5563', fontSize: '13px', cursor: 'pointer', userSelect: 'none' }}
+                          >
+                            <span style={{ fontSize: '10px', transform: `scale(0.85) rotate(${showExpressionPanel ? 90 : 0}deg)`, display: 'inline-block' }}>{'\u25B6'}</span>
+                            <span>Computed Traces{computedExpressions.length > 0 ? ` (${computedExpressions.length})` : ''}</span>
+                          </div>
+                          {showExpressionPanel && (
+                            <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                                <TextField
+                                  variant="outlined"
+                                  size="small"
+                                  placeholder="e.g. {V(1)} - {V(2)}"
+                                  value={expressionDraft}
+                                  onChange={(e) => { setExpressionDraft(e.target.value); setExpressionDraftError('') }}
+                                  style={{ minWidth: '260px', flex: 1 }}
+                                  error={!!expressionDraftError}
+                                />
+                                <TextField
+                                  variant="outlined"
+                                  size="small"
+                                  placeholder="Name (optional)"
+                                  value={expressionNameDraft}
+                                  onChange={(e) => setExpressionNameDraft(e.target.value)}
+                                  style={{ minWidth: '140px' }}
+                                />
+                                <FormControl variant="outlined" size="small" style={{ minWidth: '160px' }}>
+                                  <InputLabel>Insert signal</InputLabel>
+                                  <Select
+                                    label="Insert signal"
+                                    value=""
+                                    onChange={(e) => handleInsertSignal(e.target.value)}
+                                  >
+                                    {getSignalsList().map((sig) => (
+                                      <MenuItem key={sig.name} value={sig.name}>{sig.name}</MenuItem>
+                                    ))}
+                                  </Select>
+                                </FormControl>
+                                <Button
+                                  variant="contained"
+                                  color="primary"
+                                  size="small"
+                                  onClick={handleAddExpression}
+                                  disabled={!expressionDraft.trim()}
+                                >
+                                  Add
+                                </Button>
+                              </div>
+                              {expressionDraftError && (
+                                <div style={{ color: '#c62828', fontSize: '12px' }}>{expressionDraftError}</div>
+                              )}
+                              {computedExpressions.length > 0 && (() => {
+                                const graphDataForErrors = getEffectiveGraphData()
+                                const { errors: computedErrors } = resolveComputedExpressions(graphDataForErrors)
+                                return (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                    {computedExpressions.map((expr) => (
+                                      <div key={expr.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }}>
+                                        <span
+                                          title={expr.expression.replace(/[{}]/g, '')}
+                                          style={{ fontFamily: expr.name ? 'inherit' : 'monospace', backgroundColor: '#e4e6eb', padding: '2px 8px', borderRadius: '4px' }}
+                                        >
+                                          {expr.name || expr.expression.replace(/[{}]/g, '')}
+                                        </span>
+                                        {computedErrors[expr.id] && (
+                                          <span style={{ color: '#c62828' }}>{computedErrors[expr.id]}</span>
+                                        )}
+                                        <span
+                                          onClick={() => handleRemoveExpression(expr.id)}
+                                          style={{ cursor: 'pointer', color: '#6b7280', fontWeight: 'bold' }}
+                                        >
+                                          {'\u00D7'}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )
+                              })()}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '15px', alignItems: 'center', justifyContent: 'center', padding: '15px', margin: '20px 0px', backgroundColor: 'white', borderRadius: '5px' }}>
+                        {history && <FormControl variant="outlined" size='small' style={{ minWidth: '200px' }} className={classes.formControl}>
+                          <InputLabel htmlFor="outlined-age-native-simple">Compare simulation</InputLabel>
+                          <Select
+                            labelId="select-simulation-history"
+                            id="select-sim"
+                            value={historyId}
+                            style={{ minWidth: '300px' }}
+                            onChange={handleChangeSim}
+                            label="Compare simulation"
+                            className={classes.selectEmpty}
+                          >
+                            <MenuItem value="">
                                 None
-                              </MenuItem>
-                              {history.map(sim => {
-                                return <MenuItem key={sim.id} value={sim.id}>{sim.simulation_type} at {sim.simulation_time.toLocaleString()}</MenuItem>
-                              })}
-                            </Select>
-                          </FormControl>}
-                          {result.isGraph === 'true' && !compare && <Button variant="contained" style={{ marginLeft: '1%' }} color="primary" size="medium" onClick={handleCsvDownload}>
+                            </MenuItem>
+                            {history.map(sim => {
+                              return <MenuItem key={sim.id} value={sim.id}>{sim.simulation_type} at {sim.simulation_time.toLocaleString()}</MenuItem>
+                            })}
+                          </Select>
+                        </FormControl>}
+                        {result.isGraph === 'true' && !compare && (
+                          <Button variant="outlined" color="primary" size="medium" onClick={() => setIsOverlapping(!isOverlapping)} style={{ minWidth: '150px', marginLeft: '10px' }}>
+                            {isOverlapping ? 'Show Stacked' : 'Overlap Graphs'}
+                          </Button>
+                        )}
+                        {result.isGraph === 'true' && !compare && (
+                          <Button variant="outlined" color="primary" size="medium" onClick={() => setShowPeaks(!showPeaks)} style={{ minWidth: '150px', marginLeft: '10px' }}>
+                            {showPeaks ? 'Hide Peak Markers' : 'Show Peak Markers'}
+                          </Button>
+                        )}
+                        {result.isGraph === 'true' && !compare && <Button variant="contained" color="primary" size="medium" onClick={handleCsvDownload} style={{ minWidth: '200px', marginLeft: '10px' }}>
                             Download Graph Output
-                          </Button>}
+                        </Button>}
+                      </div>
+                      {!compare && (() => {
+                        const filteredData = getFilteredGraphData()
+                        if (!filteredData || filteredData.y_points.length === 0) {
+                          return (
+                            <div style={{ padding: '40px', backgroundColor: '#fafafa', border: '1px solid #e0e0e0', borderRadius: '4px', textAlign: 'center', color: '#999' }}>
+                              No signals selected. Please select at least one signal to display.
+                            </div>
+                          )
+                        }
+                        return (
+                          <Graph
+                            labels={filteredData.labels}
+                            x={filteredData.x_points}
+                            y={filteredData.y_points}
+                            xscale={xscale}
+                            yscale={yscale}
+                            precision={precision}
+                            probeColors={filteredData.probeColors}
+                            stacked={!isOverlapping}
+                            showLegend={false}
+                            showPeaks={showPeaks}
+                          />
+                        )
+                      })()}
+                      {compare && comparingSim && <div style={{ display: 'flex' }}>
+                        <TableContainer component={Paper} style={{ float: 'left' }}>
+                          <Table className={classes.table} aria-label="simple table">
+                            <TableHead>
+                              <TableRow>
+                                <TableCell></TableCell>
+                                {
+                                  result.graph.labels.map(ele => {
+                                    return <TableCell key={ele} align="center">{ele}</TableCell>
+                                  })
+                                }
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              <TableRow>
+                                <TableCell>Max value</TableCell>
+                                <TableCell align="center">{(Math.max(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
+                                {
+                                  result.graph.y_points.map(ele => {
+                                    return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  })}
+                              </TableRow>
+                              <TableRow>
+                                <TableCell>Min value</TableCell>
+                                <TableCell align="center">{(Math.min(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
+                                {
+                                  result.graph.y_points.map(ele => {
+                                    return <TableCell key={ele} align="center">{Math.min(...ele) / scales[yscale]}</TableCell>
+                                  })}
+                              </TableRow>
+                            </TableBody>
+                          </Table>
+                        </TableContainer>
+                        <TableContainer component={Paper} style={{ float: 'right', marginLeft: '2%' }}>
+                          <Table className={classes.table} aria-label="simple table">
+                            <TableHead>
+                              <TableRow>
+                                <TableCell></TableCell>
+                                {
+                                  comparingSim.labels.map(ele => {
+                                    return <TableCell key={ele} align="center">{ele}</TableCell>
+                                  })
+                                }
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              <TableRow>
+                                <TableCell>Max value</TableCell>
+                                <TableCell align="center">{(Math.max(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
+                                {
+                                  comparingSim.y_points.map(ele => {
+                                    return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  })}
+                              </TableRow>
+                              <TableRow>
+                                <TableCell>Min value</TableCell>
+                                <TableCell align="center">{(Math.min(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
+                                {
+                                  comparingSim.y_points.map(ele => {
+                                    return <TableCell key={ele} align="center">{(Math.min(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  })}
+                              </TableRow>
+                            </TableBody>
+                          </Table>
+                        </TableContainer>
+                      </div>}
+                    </Paper>
+                    <Paper className={classes.paper}>
+                      {compare && <div style={{ display: 'flex', textAlign: 'left' }}>
+                        <div style={{ width: '50%' }}>
+                          <h2 style={{ marginLeft: '30%' }}>Current Netlist</h2>
+                          <div>{netlist.split('\n').map((i, key) => {
+                            return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
+                          })}</div>
                         </div>
-                        {!compare && <Graph
-                          labels={result.graph.labels}
-                          x={result.graph.x_points}
-                          y={result.graph.y_points}
-                          xscale={xscale}
-                          yscale={yscale}
-                          precision={precision}
-                        />}
-                        {compare && comparingSim && <div style={{ display: 'flex' }}>
-                          <TableContainer component={Paper} style={{ float: 'left' }}>
-                            <Table className={classes.table} aria-label="simple table">
-                              <TableHead>
-                                <TableRow>
-                                  <TableCell></TableCell>
-                                  {
-                                    result.graph.labels.map(ele => {
-                                      return <TableCell key={ele} align="center">{ele}</TableCell>
-                                    })
-                                  }
-                                </TableRow>
-                              </TableHead>
-                              <TableBody>
-                                <TableRow>
-                                  <TableCell>Max value</TableCell>
-                                  <TableCell align="center">{(Math.max(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
-                                  {
-                                    result.graph.y_points.map(ele => {
-                                      return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
-                                    })}
-                                </TableRow>
-                                <TableRow>
-                                  <TableCell>Min value</TableCell>
-                                  <TableCell align="center">{(Math.min(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
-                                  {
-                                    result.graph.y_points.map(ele => {
-                                      return <TableCell key={ele} align="center">{Math.min(...ele) / scales[yscale]}</TableCell>
-                                    })}
-                                </TableRow>
-                              </TableBody>
-                            </Table>
-                          </TableContainer>
-                          <TableContainer component={Paper} style={{ float: 'right', marginLeft: '2%' }}>
-                            <Table className={classes.table} aria-label="simple table">
-                              <TableHead>
-                                <TableRow>
-                                  <TableCell></TableCell>
-                                  {
-                                    comparingSim.labels.map(ele => {
-                                      return <TableCell key={ele} align="center">{ele}</TableCell>
-                                    })
-                                  }
-                                </TableRow>
-                              </TableHead>
-                              <TableBody>
-                                <TableRow>
-                                  <TableCell>Max value</TableCell>
-                                  <TableCell align="center">{(Math.max(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
-                                  {
-                                    comparingSim.y_points.map(ele => {
-                                      return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
-                                    })}
-                                </TableRow>
-                                <TableRow>
-                                  <TableCell>Min value</TableCell>
-                                  <TableCell align="center">{(Math.min(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
-                                  {
-                                    comparingSim.y_points.map(ele => {
-                                      return <TableCell key={ele} align="center">{(Math.min(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
-                                    })}
-                                </TableRow>
-                              </TableBody>
-                            </Table>
-                          </TableContainer>
-                        </div>}
-                      </Paper>
-                      <Paper className={classes.paper}>
-                        {compare && <div style={{ display: 'flex', textAlign: 'left' }}>
-                          <div style={{ width: '50%' }}>
-                            <h2 style={{ marginLeft: '30%' }}>Current Netlist</h2>
-                            <div>{netlist.split('\n').map((i, key) => {
-                              return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
-                            })}</div>
-                          </div>
-                          <div style={{ width: '50%' }}>
-                            <h2 style={{ marginLeft: '30%' }}>Compared Netlist</h2>
-                            <div>{compareNetlist.split('\n').map((i, key) => {
-                              return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
-                            })}</div>
-                          </div>
-                        </div>}
-                      </Paper>
-                    </Grid>
-                    : (result.isGraph === 'true') ? <span>SOMETHING WENT WRONG PLEASE CHECK THE SIMULATION PARAMETERS.</span> : <span></span>
-                }
+                        <div style={{ width: '50%' }}>
+                          <h2 style={{ marginLeft: '30%' }}>Compared Netlist</h2>
+                          <div>{compareNetlist.split('\n').map((i, key) => {
+                            return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
+                          })}</div>
+                        </div>
+                      </div>}
+                    </Paper>
+                  </Grid>
+                  : (result.isGraph === 'true') ? <span>SOMETHING WENT WRONG PLEASE CHECK THE SIMULATION PARAMETERS.</span> : <span></span>
+              }
 
-                {
-                  (result.isGraph === 'false')
-                    ? <Grid item xs={12} sm={12}>
-                      <Paper className={classes.paper}>
-                        <Typography variant="h4" align="center" gutterBottom>
+              {
+                (result.isGraph === 'false')
+                  ? <Grid item xs={12} sm={12}>
+                    <Paper className={classes.paper}>
+                      <Typography variant="h4" align="center" gutterBottom>
                           OUTPUT
-                        </Typography>
-                        <div style={{ padding: '15px 10px 10px 10px', backgroundColor: 'white', margin: '20px 0px', borderRadius: '5px' }}>
-                          <TextField
-                            style={{ width: '20%' }}
-                            id="notation"
-                            size='small'
-                            variant="outlined"
-                            select
-                            label="Select Notation"
-                            value={notation}
-                            onChange={handleNotation}
-                            SelectProps={{
-                              native: true
-                            }}
-                          >
-                            <option value='Engineering'>
+                      </Typography>
+                      <div style={{ padding: '15px 10px 10px 10px', backgroundColor: 'white', margin: '20px 0px', borderRadius: '5px' }}>
+                        <TextField
+                          style={{ width: '20%' }}
+                          id="notation"
+                          size='small'
+                          variant="outlined"
+                          select
+                          label="Select Notation"
+                          value={notation}
+                          onChange={handleNotation}
+                          SelectProps={{
+                            native: true
+                          }}
+                        >
+                          <option value='Engineering'>
                               Engineering Notation
-                            </option>
-                            <option value='Scientific'>
+                          </option>
+                          <option value='Scientific'>
                               Scientific Notation
-                            </option>
-                          </TextField>
+                          </option>
+                        </TextField>
 
-                          <TextField
-                            style={{ width: '20%', marginLeft: '10px' }}
-                            id="precision"
-                            size='small'
-                            variant="outlined"
-                            select
-                            label="Select Precision"
-                            value={precision}
-                            onChange={handlePrecision}
-                            SelectProps={{
-                              native: true
-                            }}
+                        <TextField
+                          style={{ width: '20%', marginLeft: '10px' }}
+                          id="precision"
+                          size='small'
+                          variant="outlined"
+                          select
+                          label="Select Precision"
+                          value={precision}
+                          onChange={handlePrecision}
+                          SelectProps={{
+                            native: true
+                          }}
+                        >
+                          {
+                            precisionArr.map((d, i) => {
+                              return (
+                                <option key={i} value={d}>
+                                  {d}
+                                </option>
+                              )
+                            })
+                          }
+
+                        </TextField>
+                        {history && <FormControl variant="outlined" size='small' style={{ marginLeft: '1%' }} className={classes.formControl}>
+                          <InputLabel htmlFor="outlined-age-native-simple">Compare simulation</InputLabel>
+                          <Select
+                            labelId="select-simulation-history"
+                            id="select-sim"
+                            value={historyId}
+                            style={{ minWidth: '300px' }}
+                            onChange={handleChangeSim}
+                            label="Compare simulation"
+                            className={classes.selectEmpty}
                           >
-                            {
-                              precisionArr.map((d, i) => {
-                                return (
-                                  <option key={i} value={d}>
-                                    {d}
-                                  </option>
-                                )
-                              })
-                            }
-
-                          </TextField>
-                          {history && <FormControl variant="outlined" size='small' style={{ marginLeft: '1%' }} className={classes.formControl}>
-                            <InputLabel htmlFor="outlined-age-native-simple">Compare simulation</InputLabel>
-                            <Select
-                              labelId="select-simulation-history"
-                              id="select-sim"
-                              value={historyId}
-                              style={{ minWidth: '300px' }}
-                              onChange={handleChangeSim}
-                              label="Compare simulation"
-                              className={classes.selectEmpty}
-                            >
-                              <MenuItem value="">
+                            <MenuItem value="">
                                 None
-                              </MenuItem>
-                              {history.map(sim => {
-                                return <MenuItem key={sim.id} value={sim.id}>{sim.simulation_type} at {sim.simulation_time.toLocaleString()}</MenuItem>
-                              })}
-                            </Select>
-                          </FormControl>}
-                        </div>
-                        <div style={{ display: 'flex' }}>
-                          <TableContainer component={Paper} style={{ float: 'left' }}>
-                            <Table className={classes.table} aria-label="simple table">
-                              <TableHead>
-                                <TableRow>
-                                  <TableCell align="center">Node/Branch</TableCell>
-                                  <TableCell align="center">Value</TableCell>
-                                  <TableCell align="center">Unit</TableCell>
+                            </MenuItem>
+                            {history.map(sim => {
+                              return <MenuItem key={sim.id} value={sim.id}>{sim.simulation_type} at {sim.simulation_time.toLocaleString()}</MenuItem>
+                            })}
+                          </Select>
+                        </FormControl>}
+                      </div>
+                      <div style={{ display: 'flex' }}>
+                        <TableContainer component={Paper} style={{ float: 'left' }}>
+                          <Table className={classes.table} aria-label="simple table">
+                            <TableHead>
+                              <TableRow>
+                                <TableCell align="center">Node/Branch</TableCell>
+                                <TableCell align="center">Value</TableCell>
+                                <TableCell align="center">Unit</TableCell>
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              {result.text.map((line, index) => (
+                                <TableRow key={index}>
+                                  <TableCell align="center">{line.split('=')[0]}</TableCell>
+                                  <TableCell align="center">
+                                    {(line.split(' ')[3] === '\n')
+                                      ? (parseFloat(line.split(' ')[2]))
+                                      : (notation === 'Scientific'
+                                        ? ((parseFloat(line.split(' ')[2]) / Math.pow(10, exactDecimal[index])).toFixed(precision).toString() + 'e' + ((exactDecimal[index]) >= 0
+                                          ? '+' + (exactDecimal[index]).toString()
+                                          : exactDecimal[index]).toString())
+                                        : (parseFloat(line.split(' ')[2]) / scales[scalesNonGraphArray[index]]).toFixed(precision))}
+                                  </TableCell>
+                                  <TableCell align="center">{(scalesNonGraphArray[index] === 'si' || notation === 'Scientific' || line.split(' ')[3] === '\n') ? '' : scalesNonGraphArray[index]}{line.split(' ')[3]}</TableCell>
                                 </TableRow>
-                              </TableHead>
-                              <TableBody>
-                                {result.text.map((line, index) => (
+                              ))
+                              }
+                            </TableBody>
+                          </Table>
+                        </TableContainer>
+                        {compare && <TableContainer component={Paper} style={{ float: 'right', marginLeft: '2%' }}>
+                          <Table className={classes.table} aria-label="simple table">
+                            <TableHead>
+                              <TableRow>
+                                <TableCell align="center">Node/Branch</TableCell>
+                                <TableCell align="center">Value</TableCell>
+                                <TableCell align="center">Unit</TableCell>
+                              </TableRow>
+                            </TableHead>
+                            <TableBody>
+                              {comparingSim.map((line, index) => {
+                                return (
                                   <TableRow key={index}>
                                     <TableCell align="center">{line.split('=')[0]}</TableCell>
                                     <TableCell align="center">
                                       {(line.split(' ')[3] === '\n')
                                         ? (parseFloat(line.split(' ')[2]))
                                         : (notation === 'Scientific'
-                                          ? ((parseFloat(line.split(' ')[2]) / Math.pow(10, exactDecimal[index])).toFixed(precision).toString() + 'e' + ((exactDecimal[index]) >= 0
-                                            ? '+' + (exactDecimal[index]).toString()
-                                            : exactDecimal[index]).toString())
-                                          : (parseFloat(line.split(' ')[2]) / scales[scalesNonGraphArray[index]]).toFixed(precision))}
+                                          ? ((parseFloat(line.split(' ')[2]) / Math.pow(10, exactDecimalCompare[index])).toFixed(precision).toString() + 'e' + ((exactDecimalCompare[index]) >= 0
+                                            ? '+' + (exactDecimalCompare[index]).toString()
+                                            : exactDecimalCompare[index]).toString())
+                                          : (parseFloat(line.split(' ')[2]) / scales[scalesNonGraphArrayCompare[index]]).toFixed(precision))}
                                     </TableCell>
-                                    <TableCell align="center">{(scalesNonGraphArray[index] === 'si' || notation === 'Scientific' || line.split(' ')[3] === '\n') ? '' : scalesNonGraphArray[index]}{line.split(' ')[3]}</TableCell>
+                                    <TableCell align="center">{(scalesNonGraphArrayCompare[index] === 'si' || notation === 'Scientific' || line.split(' ')[3] === '\n') ? '' : scalesNonGraphArrayCompare[index]}{line.split(' ')[3]}</TableCell>
                                   </TableRow>
-                                ))
-                                }
-                              </TableBody>
-                            </Table>
-                          </TableContainer>
-                          {compare && <TableContainer component={Paper} style={{ float: 'right', marginLeft: '2%' }}>
-                            <Table className={classes.table} aria-label="simple table">
-                              <TableHead>
-                                <TableRow>
-                                  <TableCell align="center">Node/Branch</TableCell>
-                                  <TableCell align="center">Value</TableCell>
-                                  <TableCell align="center">Unit</TableCell>
-                                </TableRow>
-                              </TableHead>
-                              <TableBody>
-                                {comparingSim.map((line, index) => {
-                                  return (
-                                    <TableRow key={index}>
-                                      <TableCell align="center">{line.split('=')[0]}</TableCell>
-                                      <TableCell align="center">
-                                        {(line.split(' ')[3] === '\n')
-                                          ? (parseFloat(line.split(' ')[2]))
-                                          : (notation === 'Scientific'
-                                            ? ((parseFloat(line.split(' ')[2]) / Math.pow(10, exactDecimalCompare[index])).toFixed(precision).toString() + 'e' + ((exactDecimalCompare[index]) >= 0
-                                              ? '+' + (exactDecimalCompare[index]).toString()
-                                              : exactDecimalCompare[index]).toString())
-                                            : (parseFloat(line.split(' ')[2]) / scales[scalesNonGraphArrayCompare[index]]).toFixed(precision))}
-                                      </TableCell>
-                                      <TableCell align="center">{(scalesNonGraphArrayCompare[index] === 'si' || notation === 'Scientific' || line.split(' ')[3] === '\n') ? '' : scalesNonGraphArrayCompare[index]}{line.split(' ')[3]}</TableCell>
-                                    </TableRow>
-                                  )
-                                })
-                                }
+                                )
+                              })
+                              }
 
-                              </TableBody>
-                            </Table>
-                          </TableContainer>}
+                            </TableBody>
+                          </Table>
+                        </TableContainer>}
+                      </div>
+                    </Paper>
+                    <Paper className={classes.paper}>
+                      {compare && <div style={{ display: 'flex', textAlign: 'left' }}>
+                        <div style={{ width: '50%' }}>
+                          <h2 style={{ marginLeft: '30%' }}>Current Netlist</h2>
+                          <div>{netlist.split('\n').map((i, key) => {
+                            return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
+                          })}</div>
                         </div>
-                      </Paper>
-                      <Paper className={classes.paper}>
-                        {compare && <div style={{ display: 'flex', textAlign: 'left' }}>
-                          <div style={{ width: '50%' }}>
-                            <h2 style={{ marginLeft: '30%' }}>Current Netlist</h2>
-                            <div>{netlist.split('\n').map((i, key) => {
-                              return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
-                            })}</div>
-                          </div>
-                          <div style={{ width: '50%' }}>
-                            <h2 style={{ marginLeft: '30%' }}>Compared Netlist</h2>
-                            <div>{compareNetlist.split('\n').map((i, key) => {
-                              return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
-                            })}</div>
-                          </div>
+                        <div style={{ width: '50%' }}>
+                          <h2 style={{ marginLeft: '30%' }}>Compared Netlist</h2>
+                          <div>{compareNetlist.split('\n').map((i, key) => {
+                            return <h3 style={{ marginLeft: '30%' }} key={key}>{i}</h3>
+                          })}</div>
+                        </div>
 
-                        </div>}
-                      </Paper>
-                    </Grid>
-                    : <span></span>
-                }</>
-              : <Grid item xs={12} sm={12}>
-                <Paper className={classes.paper}>
-                  <Typography variant="h6" align="center" gutterBottom>
-                    SOMETHING WENT WRONG PLEASE CHECK THE NETLIST.
-                  </Typography>
-                </Paper>
-              </Grid>
-            }
-          </Grid>
-        </Container>
-      </Dialog>
+                      </div>}
+                    </Paper>
+                  </Grid>
+                  : <span></span>
+              }</>
+            : <Grid item xs={12} sm={12}>
+              <Paper className={classes.paper} style={{ padding: '40px', marginTop: '20px' }}>
+                <Typography variant="h5" align="center" gutterBottom style={{ color: '#ccc' }}>
+                    Simulation Results Will Appear Here
+                </Typography>
+                <Typography variant="body1" align="center" style={{ color: '#aaa' }}>
+                    Configure your simulation settings on the right panel and click Run.
+                </Typography>
+              </Paper>
+            </Grid>
+          }
+        </Grid>
+      </Container>
     </div>
   )
 }

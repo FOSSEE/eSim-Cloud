@@ -20,15 +20,20 @@ import {
 import queryString from 'query-string'
 import InfoOutlinedIcon from '@material-ui/icons/InfoOutlined'
 import ExpandMoreIcon from '@material-ui/icons/ExpandMore'
+import HistoryIcon from '@material-ui/icons/History'
 import MuiAlert from '@material-ui/lab/Alert'
 import { makeStyles } from '@material-ui/core/styles'
 import { useSelector, useDispatch } from 'react-redux'
-import { setControlLine, setControlBlock, setResultTitle, setResultGraph, setResultText, setNetlist } from '../../redux/actions/index'
-import { GenerateNetList, GenerateNodeList, GenerateCompList, ErcCheckNets } from './Helper/ToolbarTools'
+import { setControlLine, setControlBlock, setResultTitle, setResultGraph, setResultText, setNetlist, toggleSimulate } from '../../redux/actions/index'
+import { GenerateNetList, GenerateNodeList, GenerateCompList, ErcCheckNets, Save, renderGalleryXML } from './Helper/ToolbarTools'
 import SimulationScreen from '../Shared/SimulationScreen'
 import { Multiselect } from 'multiselect-react-dropdown'
 import Notice from '../Shared/Notice'
+import ErrorExplainerCard from '../Simulator/ErrorExplainerCard'
+import SimulationHistoryDrawer from '../Simulator/SimulationHistoryDrawer'
+import ChatPanel from '../AIAssistant/ChatPanel'
 import api from '../../utils/Api'
+import { saveSimulationRun } from '../../utils/simulationHistory'
 
 const useStyles = makeStyles((theme) => ({
   toolbar: {
@@ -55,9 +60,37 @@ function Alert (props) {
   return <MuiAlert elevation={6} variant="filled" {...props} />
 }
 export default function SimulationProperties (props) {
+  const {
+    setSimulateOpen,
+    setIsResult,
+    setTaskId: propSetTaskId,
+    setSimType
+  } = props
+
   const netfile = useSelector(state => state.netlistReducer)
+  const isSimulate = useSelector(state => state.schematicEditorReducer.isSimulate)
   const isSimRes = useSelector(state => state.simulationReducer.isSimRes)
-  const [taskId, setTaskId] = useState(null)
+
+  // saveSchematicReducer.details is populated by SET_SCH_SAVED after a save.
+  // Fields available: save_id, version, branch (from StateSave model & SaveListSerializer).
+  // Fallback to URL query params (window.location.search) is NOT needed here because
+  // SimulationProperties is only rendered inside the editor which already dispatches
+  // fetchSchematic → SET_SCH_SAVED, so details is always populated for saved circuits.
+  const schSave = useSelector(state => state.saveSchematicReducer)
+  // Derive the three history-API identifiers from Redux. These will be null when the
+  // circuit has never been saved (schSave.isSaved is null/false and details is {}).
+  const historySaveId = (schSave.details && schSave.details.save_id) ? String(schSave.details.save_id) : null
+  const historyVersion = (schSave.details && schSave.details.version) ? schSave.details.version : null
+  const historyBranch = (schSave.details && schSave.details.branch) ? schSave.details.branch : null
+
+  const [localTaskId, setLocalTaskId] = useState(null)
+  const setTaskId = (val) => {
+    setLocalTaskId(val)
+    if (propSetTaskId) {
+      propSetTaskId(val)
+    }
+  }
+  const taskId = localTaskId
   const dispatch = useDispatch()
   const classes = useStyles()
   const [nodeList, setNodeList] = useState([])
@@ -69,48 +102,63 @@ export default function SimulationProperties (props) {
   const [needParameters, setNeedParameters] = useState(false)
   const [status, setStatus] = useState('')
   const stats = { loading: 'loading', error: 'error', success: 'success' }
+  // errorHelp holds the structured error_help object from the backend parser,
+  // or null when no structured help is available (backward-compatibility).
+  const [errorHelp, setErrorHelp] = useState(null)
+
+  // Auto-run state to prevent infinite loops when entering the simulator via the "Send to Simulator" button
+  const [autoRunFired, setAutoRunFired] = useState(false)
+
+  // ── History drawer state ─────────────────────────────────────────────────
+  const [historyOpen, setHistoryOpen] = useState(false)
+  // historyErrorHelp holds the error_help from a SELECTED HISTORICAL result.
+  // This is separate from errorHelp (live simulation) so that Task 4 can
+  // reuse ErrorExplainerCard without duplicating its logic.
+  const [historyErrorHelp, setHistoryErrorHelp] = useState(null)
+  // historySuccessMsg is shown in the result area when a green (success)
+  // history entry is clicked but waveform data is not stored in history.
+  const [historySuccessMsg, setHistorySuccessMsg] = useState(null)
   const [dcSweepcontrolLine, setDcSweepControlLine] = useState(props.dcSweepcontrolLine ? props.dcSweepcontrolLine : {
-    parameter: '',
-    sweepType: 'Linear',
-    start: '',
-    stop: '',
-    step: '',
-    parameter2: '',
-    start2: '',
-    stop2: '',
-    step2: ''
+    parameter: localStorage.getItem('esim_dc_param') || '',
+    sweepType: localStorage.getItem('esim_dc_sweepType') || 'Linear',
+    start: localStorage.getItem('esim_dc_start') || '',
+    stop: localStorage.getItem('esim_dc_stop') || '',
+    step: localStorage.getItem('esim_dc_step') || '',
+    parameter2: localStorage.getItem('esim_dc_param2') || '',
+    start2: localStorage.getItem('esim_dc_start2') || '',
+    stop2: localStorage.getItem('esim_dc_stop2') || '',
+    step2: localStorage.getItem('esim_dc_step2') || ''
   })
   const [transientAnalysisControlLine, setTransientAnalysisControlLine] = useState(props.transientAnalysisControlLine ? props.transientAnalysisControlLine : {
-    start: '0',
-    stop: '',
-    step: '',
+    start: localStorage.getItem('esim_transient_start') || '0',
+    stop: localStorage.getItem('esim_transient_stop') || '',
+    step: localStorage.getItem('esim_transient_step') || '',
     skipInitial: false
   })
 
   const [acAnalysisControlLine, setAcAnalysisControlLine] = useState(props.acAnalysisControlLine ? props.acAnalysisControlLine : {
-    input: 'dec',
-    start: '',
-    stop: '',
-    pointsBydecade: ''
+    input: localStorage.getItem('esim_ac_input') || 'dec',
+    start: localStorage.getItem('esim_ac_start') || '',
+    stop: localStorage.getItem('esim_ac_stop') || '',
+    pointsBydecade: localStorage.getItem('esim_ac_points') || ''
   })
 
   const [tfAnalysisControlLine, setTfAnalysisControlLine] = useState(props.tfAnalysisControlLine ? props.tfAnalysisControlLine : {
-    outputNodes: false,
-    outputVoltageSource: '',
-    inputVoltageSource: ''
+    outputNodes: localStorage.getItem('esim_tf_outputNodes') === 'true',
+    outputVoltageSource: localStorage.getItem('esim_tf_outputSource') || '',
+    inputVoltageSource: localStorage.getItem('esim_tf_inputSource') || ''
   })
 
   const [NoiseAnalysisControlLine, setNoiseAnalysisControlLine] = useState(props.NoiseAnalysisControlLine ? props.NoiseAnalysisControlLine : {
-    inputVoltageSource: '',
-    input: 'dec',
-    start: '',
-    stop: '',
-    pointsBydecade: '',
-    outputSpectrum: false
+    inputVoltageSource: localStorage.getItem('esim_noise_inputSource') || '',
+    input: localStorage.getItem('esim_noise_input') || 'dec',
+    start: localStorage.getItem('esim_noise_start') || '',
+    stop: localStorage.getItem('esim_noise_stop') || '',
+    pointsBydecade: localStorage.getItem('esim_noise_points') || '',
+    outputSpectrum: localStorage.getItem('esim_noise_outputSpec') === 'true'
   })
 
   const [controlBlockParam, setControlBlockParam] = useState('')
-  const [simType, setSimType] = React.useState('')
   let typeSimulation = ''
 
   const handleControlBlockParam = (evt) => {
@@ -137,19 +185,35 @@ export default function SimulationProperties (props) {
 
   const handleDcSweepControlLine = (evt) => {
     const value = evt.target.value
+    const id = evt.target.id
+
+    if (id === 'parameter') localStorage.setItem('esim_dc_param', value)
+    if (id === 'sweepType') localStorage.setItem('esim_dc_sweepType', value)
+    if (id === 'start') localStorage.setItem('esim_dc_start', value)
+    if (id === 'stop') localStorage.setItem('esim_dc_stop', value)
+    if (id === 'step') localStorage.setItem('esim_dc_step', value)
+    if (id === 'parameter2') localStorage.setItem('esim_dc_param2', value)
+    if (id === 'start2') localStorage.setItem('esim_dc_start2', value)
+    if (id === 'stop2') localStorage.setItem('esim_dc_stop2', value)
+    if (id === 'step2') localStorage.setItem('esim_dc_step2', value)
 
     setDcSweepControlLine({
       ...dcSweepcontrolLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
 
   const handleTransientAnalysisControlLine = (evt) => {
     const value = evt.target.value
+    const id = evt.target.id
+
+    if (id === 'start') localStorage.setItem('esim_transient_start', value)
+    if (id === 'stop') localStorage.setItem('esim_transient_stop', value)
+    if (id === 'step') localStorage.setItem('esim_transient_step', value)
 
     setTransientAnalysisControlLine({
       ...transientAnalysisControlLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
   const handleTransientAnalysisControlLineUIC = (evt) => {
@@ -163,36 +227,52 @@ export default function SimulationProperties (props) {
 
   const handleAcAnalysisControlLine = (evt) => {
     const value = evt.target.value
+    const id = evt.target.id
+
+    if (id === 'input') localStorage.setItem('esim_ac_input', value)
+    if (id === 'start') localStorage.setItem('esim_ac_start', value)
+    if (id === 'stop') localStorage.setItem('esim_ac_stop', value)
+    if (id === 'pointsBydecade') localStorage.setItem('esim_ac_points', value)
 
     setAcAnalysisControlLine({
       ...acAnalysisControlLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
 
   const handleTfAnalysisControlLine = (evt) => {
     const value = evt.target.value
+    const id = evt.target.id
+    if (id === 'outputVoltageSource') localStorage.setItem('esim_tf_outputSource', value)
+    if (id === 'inputVoltageSource') localStorage.setItem('esim_tf_inputSource', value)
     setTfAnalysisControlLine({
       ...tfAnalysisControlLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
   const handleTfAnalysisControlLineNodes = (evt) => {
     const value = evt.target.checked
+    const id = evt.target.id
+    if (id === 'outputNodes') localStorage.setItem('esim_tf_outputNodes', value ? 'true' : 'false')
     setTfAnalysisControlLine({
       ...tfAnalysisControlLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
   const handleNoiseAnalysisControlLine = (evt) => {
     const value = evt.target.value
+    const id = evt.target.id
+    if (id === 'inputVoltageSource') localStorage.setItem('esim_noise_inputSource', value)
+    if (id === 'input') localStorage.setItem('esim_noise_input', value)
+    if (id === 'start') localStorage.setItem('esim_noise_start', value)
+    if (id === 'stop') localStorage.setItem('esim_noise_stop', value)
+    if (id === 'pointsBydecade') localStorage.setItem('esim_noise_points', value)
     setNoiseAnalysisControlLine({
       ...NoiseAnalysisControlLine,
-      [evt.target.id]: value
+      [id]: value
     })
   }
 
-  const [simulateOpen, setSimulateOpen] = React.useState(false)
   const handlesimulateOpen = () => {
     setSimulateOpen(true)
   }
@@ -397,7 +477,7 @@ export default function SimulationProperties (props) {
 
   // Upload the nelist
   function netlistConfig (file) {
-    const token = localStorage.getItem('esim_token')
+    const token = localStorage.getItem('esim_auth_token')
     const url = queryString.parse(window.location.href.split('editor?')[1])
     const formData = new FormData()
     formData.append('simulationType', typeSimulation)
@@ -422,8 +502,6 @@ export default function SimulationProperties (props) {
     return api.post('simulation/upload', formData, config)
   }
 
-  const [isResult, setIsResult] = useState(false)
-
   // Get the simulation result with task_Id
   function simulationResult (url) {
     let isError = false
@@ -442,7 +520,26 @@ export default function SimulationProperties (props) {
           console.log(res.data.details)
           msg = res.data.details.fail.replace("b'", '')
           isError = true
-          console.log(err)
+          // Populate structured error help when the backend parser has provided it.
+          // Path: res.data.details.error_help (set by ngspice_helper.py via error_parser.py)
+          if (res.data?.details?.error_help) {
+            setErrorHelp(res.data.details.error_help)
+          } else {
+            setErrorHelp(null)
+          }
+          // Bug 3 Part A: capture canvas XML at the moment of simulation failure.
+          let canvasXmlOnFail = null
+          try { canvasXmlOnFail = Save() } catch (e) { console.warn('[History] Could not capture canvas XML:', e) }
+          // Task 2: save failed run to localStorage history (no auth required).
+          saveSimulationRun({
+            timestamp: new Date().toISOString(),
+            success: false,
+            simulationType: typeSimulation,
+            result: res.data?.details,
+            errorHelp: res.data?.details?.error_help || null,
+            netlist: netfile.netlist || '',
+            canvasXml: canvasXmlOnFail
+          })
         } else {
           const result = res.data.details
           resPending = false
@@ -517,6 +614,21 @@ export default function SimulationProperties (props) {
           console.log('no error')
           handleStatus(stats.success)
           handlesimulateOpen()
+          // Clear any previous error help on success.
+          setErrorHelp(null)
+          // Bug 3 Part A: capture canvas XML at the moment of successful simulation.
+          let canvasXmlOnSuccess = null
+          try { canvasXmlOnSuccess = Save() } catch (e) { console.warn('[History] Could not capture canvas XML:', e) }
+          // Task 2: save successful run to localStorage history.
+          saveSimulationRun({
+            timestamp: new Date().toISOString(),
+            success: true,
+            simulationType: typeSimulation,
+            result: null,
+            errorHelp: null,
+            netlist: netfile.netlist || '',
+            canvasXml: canvasXmlOnSuccess
+          })
         } else if (resPending === false) {
           handleStatus(stats.error)
           handleErrMsg(msg)
@@ -566,10 +678,12 @@ export default function SimulationProperties (props) {
           break
         case 'Transient':
           // console.log(transientAnalysisControlLine)
-          if (transientAnalysisControlLine.step !== '' && transientAnalysisControlLine.start !== '' && transientAnalysisControlLine.start !== '') {
+          if (transientAnalysisControlLine.step !== '' && transientAnalysisControlLine.stop !== '') {
             typeSimulation = 'Transient'
             if (transientAnalysisControlLine.skipInitial === true) uic = 'UIC'
-            controlLine = `.tran ${transientAnalysisControlLine.step} ${transientAnalysisControlLine.stop} ${transientAnalysisControlLine.start} ${uic}`
+            // P0 fix: Simulation transient analysis validation allows string times and missing start time
+            const start = transientAnalysisControlLine.start !== '' ? transientAnalysisControlLine.start : '0'
+            controlLine = `.tran ${transientAnalysisControlLine.step} ${transientAnalysisControlLine.stop} ${start} ${uic}`
             dispatch(setResultTitle('Transient Analysis Output'))
             setSelectedValue(selectedValueTransientAnal)
             setSelectedValueComp(selectedValueTransientAnalComp)
@@ -666,7 +780,7 @@ export default function SimulationProperties (props) {
       if (typeSimulation !== 'noiseAnalysis') {
         controlBlock = `\n.control \nrun \nprint ${cblockline} > data.txt \n.endc \n.end`
       } else {
-        controlBlock = `\n.control \nrun \n${noiseMode} \nprint ${cblockline} > data.txt \n.endc \n.end`
+        controlBlock = `\n.control \nrun \n${noiseMode}\nprint all > data.txt \n.endc \n.end`
       }
       // console.log(controlLine)
 
@@ -697,12 +811,63 @@ export default function SimulationProperties (props) {
     setAnchorEl(null)
   }
 
+  // Auto-execute only an explicit "Send to Simulator" hand-off (autoRun flag
+  // set by NetlistPreviewPanel). Every normal simulation also stores its
+  // netlist in redux — auto-running on mere presence of '.control' replayed
+  // the previous circuit's netlist on whatever circuit was opened next.
+  React.useEffect(() => {
+    if (!autoRunFired && netfile && netfile.autoRun && netfile.netlist) {
+      setAutoRunFired(true)
+      dispatch(setNetlist(netfile.netlist, false)) // consume the one-shot flag
+      typeSimulation = 'Custom'
+      prepareNetlist(netfile.netlist)
+    }
+  }, [netfile, autoRunFired])
+
+  /**
+   * Called when the user clicks a row in SimulationHistoryDrawer.
+   * Bug 2 fix: always render something — either ErrorExplainerCard (failed) or
+   * a "waveform not available" message (success).
+   * Bug 3 fix: restore the canvas XML that was captured at simulation time.
+   */
+  const handleSelectHistoryResult = (item) => {
+    // Clear any live-simulation error / success state first.
+    setErrorHelp(null)
+    setHistorySuccessMsg(null)
+
+    // ── Bug 2 fix: set appropriate result state ─────────────────────────────
+    if (item && item.errorHelp) {
+      // Failed run with structured error help → show ErrorExplainerCard
+      setHistoryErrorHelp(item.errorHelp)
+    } else if (item && !item.success) {
+      // Failed run without structured errorHelp — clear history card
+      setHistoryErrorHelp(null)
+    } else {
+      // Successful run — waveform data is not stored in history.
+      // Show a clear message in the result area instead of a blank screen.
+      setHistoryErrorHelp(null)
+      setHistorySuccessMsg(
+        'This simulation ran successfully. The full waveform output is not available in history — run the simulation again to see the graph.'
+      )
+    }
+
+    // ── Bug 3 Part B: restore the canvas XML ───────────────────────────────
+    if (item && item.canvasXml && typeof item.canvasXml === 'string' && item.canvasXml.length > 0) {
+      try {
+        renderGalleryXML(item.canvasXml)
+      } catch (e) {
+        console.error('[History] Failed to restore canvas XML:', e)
+      }
+    }
+  }
+
   const open = Boolean(anchorEl)
   const id = open ? 'simple-popover' : undefined
 
   return (
     <>
-      <div className={classes.SimulationOptions}>
+      <div className={classes.toolbar} />
+      <div className={classes.simulationOptions}>
         <Snackbar
           open={needParameters}
           autoHideDuration={6000}
@@ -730,8 +895,79 @@ export default function SimulationProperties (props) {
             Cannot simulate an incomplete circuit!
           </Alert>
         </Snackbar>
-        <SimulationScreen open={simulateOpen} isResult={isResult} close={handleSimulateClose} taskId={taskId} simType={simType} />
         <Notice status={status} open={err} msg={errMsg} close={handleErrClose} />
+        {/* ErrorExplainerCard for LIVE simulation errors (morning session, Task 4 source A). */}
+        {errorHelp && (
+          <ErrorExplainerCard
+            summary={errorHelp.summary}
+            hints={errorHelp.hints}
+            codes={errorHelp.codes}
+            onAskAI={() => {
+              const message =
+                'I got this simulation error: ' +
+                errorHelp.summary +
+                (errorHelp.hints && errorHelp.hints.length > 0
+                  ? '. Hints: ' + errorHelp.hints.join(', ')
+                  : '')
+              window.dispatchEvent(
+                new CustomEvent('esim-open-chat-with-prompt', { detail: { message } })
+              )
+            }}
+          />
+        )}
+        {/* ErrorExplainerCard for HISTORICAL simulation errors (Task 4 source B).
+            Reuses the same component — no duplication. Only shown when the user
+            has clicked a failed run inside SimulationHistoryDrawer. */}
+        {historyErrorHelp && (
+          <ErrorExplainerCard
+            summary={historyErrorHelp.summary}
+            hints={historyErrorHelp.hints}
+            codes={historyErrorHelp.codes}
+            onAskAI={() => {
+              const message =
+                'I got this simulation error: ' +
+                historyErrorHelp.summary +
+                (historyErrorHelp.hints && historyErrorHelp.hints.length > 0
+                  ? '. Hints: ' + historyErrorHelp.hints.join(', ')
+                  : '')
+              window.dispatchEvent(
+                new CustomEvent('esim-open-chat-with-prompt', { detail: { message } })
+              )
+            }}
+          />
+        )}
+        {/* History button + drawer — localStorage only, no auth required. */}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', padding: '4px 8px', marginTop: '20px' }}>
+          <Button
+            id="sim-history-open-btn"
+            variant="outlined"
+            color="default"
+            size="small"
+            startIcon={<HistoryIcon />}
+            onClick={() => setHistoryOpen(true)}
+          >
+            History
+          </Button>
+        </div>
+        <SimulationHistoryDrawer
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          onSelectResult={handleSelectHistoryResult}
+        />
+        {/* Bug 2 fix: show "success, waveform not available" message for green entries */}
+        {historySuccessMsg && (
+          <div style={{
+            margin: '8px',
+            padding: '12px',
+            backgroundColor: '#e8f5e9',
+            border: '1px solid #a5d6a7',
+            borderRadius: 4
+          }}>
+            <Typography variant="body2" style={{ color: '#2e7d32' }}>
+              ✅ {historySuccessMsg}
+            </Typography>
+          </div>
+        )}
         {/* Simulation modes list */}
         <List>
           {/* DC Solver */}
@@ -1015,17 +1251,17 @@ export default function SimulationProperties (props) {
                       <span style={{ marginLeft: '10px' }}>S</span>
                     </ListItem>
                     <ListItem>
-                      <TextField id="stop" label="Stop Time" size='small' variant="outlined"
-                        value={transientAnalysisControlLine.stop}
-                        error={!transientAnalysisControlLine.stop}
+                      <TextField id="step" label="Step Time" size='small' variant="outlined"
+                        value={transientAnalysisControlLine.step}
+                        error={!transientAnalysisControlLine.step}
                         onChange={handleTransientAnalysisControlLine}
                       />
                       <span style={{ marginLeft: '10px' }}>S</span>
                     </ListItem>
                     <ListItem>
-                      <TextField id="step" label="Time Step" size='small' variant="outlined"
-                        value={transientAnalysisControlLine.step}
-                        error={!transientAnalysisControlLine.step}
+                      <TextField id="stop" label="Stop Time" size='small' variant="outlined"
+                        value={transientAnalysisControlLine.stop}
+                        error={!transientAnalysisControlLine.stop}
                         onChange={handleTransientAnalysisControlLine}
                       />
                       <span style={{ marginLeft: '10px' }}>S</span>
@@ -1564,7 +1800,28 @@ export default function SimulationProperties (props) {
               Simulation Result
             </Button>
           </ListItem>
+
         </List>
+
+        {/* SimulationHistoryDrawer — mounted here so it is always available.
+            saveId / version / branch come from Redux saveSchematicReducer.details
+            (populated by SET_SCH_SAVED after any save). They will be null when
+            the circuit has never been saved — the drawer handles that state. */}
+        <SimulationHistoryDrawer
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          saveId={historySaveId}
+          version={historyVersion}
+          branch={historyBranch}
+          onSelectResult={handleSelectHistoryResult}
+        />
+
+        {/* AI Chat Panel — embedded inline so it receives the esim-open-chat-with-prompt
+            event fired by the ErrorExplainerCard's "Ask AI About This Error" button.
+            Placed below all simulation controls for natural reading flow. */}
+        <div style={{ padding: '8px 4px 4px' }}>
+          <ChatPanel />
+        </div>
       </div>
     </>
   )

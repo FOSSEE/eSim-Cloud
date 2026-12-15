@@ -24,7 +24,7 @@ SECRET_KEY = os.environ.get(
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = bool(os.environ.get("DJANGO_DEBUG", default=True) == 'True')
 
-ALLOWED_HOSTS = ['0.0.0.0', 'localhost', '127.0.0.1']
+ALLOWED_HOSTS = ['0.0.0.0', 'localhost', '127.0.0.1', 'django', 'nginx']
 
 # Application definition
 
@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     'arduinoAPI',
     'workflowAPI',
     'ltiAPI',
+    'chatbotAPI',
 ]
 
 MIDDLEWARE = [
@@ -124,17 +125,17 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 # Mail server config
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
+if EMAIL_HOST_USER:
+    EMAIL_BACKEND = os.environ.get("EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")
+else:
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
-# use this for console emails
-EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
-
-# Note SMTP is slow
-# EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-# EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.gmail.com")
-# EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "email@gmail.com")
-# EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "gmailpassword")
-# EMAIL_PORT = os.environ.get("EMAIL_PORT", 587)
-# EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", True)
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "smtp.gmail.com")
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", 587))
+EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "True") == "True"
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 
 SOCIAL_AUTH_GOOGLE_OAUTH2_KEY = os.environ.get(
     "SOCIAL_AUTH_GOOGLE_OAUTH2_KEY", "")
@@ -142,11 +143,16 @@ SOCIAL_AUTH_GOOGLE_OAUTH2_KEY = os.environ.get(
 SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET = os.environ.get(
     "SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET", "")
 
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
 GOOGLE_OAUTH_REDIRECT_URI = os.environ.get(
     "GOOGLE_OAUTH_REDIRECT_URI", "http://localhost/api/auth/google-callback")
 
 POST_ACTIVATE_REDIRECT_URL = os.environ.get(
     "POST_ACTIVATE_REDIRECT_URL", "http://localhost/")
+
+# AI Assistant API Key
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 DJOSER = {
     'SEND_ACTIVATION_EMAIL': True,
@@ -191,6 +197,12 @@ USE_TZ = True
 
 # Allow CORS for Public API
 CORS_ORIGIN_ALLOW_ALL = True
+CORS_ALLOWED_ORIGINS = [
+    'http://localhost:3000',
+    'http://localhost',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1'
+]
 
 # Static files for django admin and DRF
 STATIC_ROOT = os.path.join(BASE_DIR, 'static')
@@ -213,6 +225,7 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_IMPORTS = (
     'simulationAPI.tasks',
+    'simulationAPI.verilog_tasks',
     'arduinoAPI.tasks'
 )
 

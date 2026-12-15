@@ -9,7 +9,8 @@ import LayoutSidebar from './LayoutSidebar'
 const useStyles = makeStyles((theme) => ({
   appBar: {
     borderBottom: `1px solid ${theme.palette.divider}`,
-    zIndex: theme.zIndex.drawer + 1
+    zIndex: theme.zIndex.drawer + 1,
+    overflow: 'visible'
   },
   menuButton: {
     marginRight: theme.spacing(1),
@@ -21,7 +22,7 @@ const useStyles = makeStyles((theme) => ({
 }))
 
 // Common layout for Dashboard and Schematic Editor
-function Layout ({ header, resToolbar, sidebar }) {
+function Layout ({ header, resToolbar, sidebar, isDashboard }) {
   const classes = useStyles()
   const [mobileOpen, setMobileOpen] = React.useState(false)
 
@@ -41,25 +42,29 @@ function Layout ({ header, resToolbar, sidebar }) {
         {header}
 
         <Toolbar variant="dense" color="default">
-          <IconButton
-            color="inherit"
-            aria-label="open drawer"
-            edge="start"
-            size="small"
-            onClick={handleDrawerToggle}
-            className={classes.menuButton}
-          >
-            <MenuIcon fontSize="small" />
-          </IconButton>
+          {sidebar && (
+            <IconButton
+              color="inherit"
+              aria-label="open drawer"
+              edge="start"
+              size="small"
+              onClick={handleDrawerToggle}
+              className={classes.menuButton}
+            >
+              <MenuIcon fontSize="small" />
+            </IconButton>
+          )}
 
           {resToolbar}
         </Toolbar>
       </AppBar>
 
       {/* Left Sidebar for Layout */}
-      <LayoutSidebar mobileOpen={mobileOpen} mobileClose={handleDrawerToggle}>
-        {sidebar}
-      </LayoutSidebar>
+      {sidebar && (
+        <LayoutSidebar mobileOpen={mobileOpen} mobileClose={handleDrawerToggle} isDashboard={isDashboard}>
+          {sidebar}
+        </LayoutSidebar>
+      )}
     </>
   )
 }

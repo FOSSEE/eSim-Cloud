@@ -72,6 +72,7 @@ export default function LTIConfig () {
   })
 
   const { secretKey, consumerKey, configURL, configExists, score, modelSchematic } = ltiDetails
+  const [scoreError, setScoreError] = React.useState('')
   const [schematic, setSchematic] = React.useState('')
   const [history, setHistory] = React.useState([])
   const [historyId, setHistoryId] = React.useState('')
@@ -102,7 +103,7 @@ export default function LTIConfig () {
 
   useEffect(() => {
     var url = queryString.parse(window.location.href.split('lti?')[1])
-    const token = localStorage.getItem('esim_token')
+    const token = localStorage.getItem('esim_auth_token')
     const config = {
       headers: {
         'Content-Type': 'application/json'
@@ -134,7 +135,7 @@ export default function LTIConfig () {
 
   useEffect(() => {
     var url = queryString.parse(window.location.href.split('lti?')[1])
-    const token = localStorage.getItem('esim_token')
+    const token = localStorage.getItem('esim_auth_token')
     const config = {
       headers: {
         'Content-Type': 'application/json'
@@ -179,7 +180,7 @@ export default function LTIConfig () {
   // to get test cases for LTI
   useEffect(() => {
     var url = queryString.parse(window.location.href.split('lti?')[1])
-    const token = localStorage.getItem('esim_token')
+    const token = localStorage.getItem('esim_auth_token')
     const config = {
       headers: {
         'Content-Type': 'application/json'
@@ -203,6 +204,14 @@ export default function LTIConfig () {
 
   // eslint-disable-next-line
   const handleLTIGenerate = () => {
+    if (!ltiDetails.consumerKey || !ltiDetails.secretKey) {
+      setLTIDetails({ ...ltiDetails, consumerError: 'Consumer Key and Secret Key are required.' })
+      return
+    }
+    if (!ltiDetails.modelSchematic || !ltiDetails.modelSchematic.id) {
+      setLTIDetails({ ...ltiDetails, consumerError: 'Please select a schematic before generating LTI URL.' })
+      return
+    }
     var score = ''
     if (!ltiDetails.scored) {
       score = null
@@ -251,10 +260,11 @@ export default function LTIConfig () {
           configURL: '',
           configExists: false,
           consumerError: '',
-          score: '',
+          score: null,
           initialSchematic: '',
           modelSchematic: modelSchematic,
           testCase: null,
+          scored: true,
           id: ''
         })
         setHistoryId('')
@@ -272,11 +282,23 @@ export default function LTIConfig () {
   }
 
   const handleScore = (e) => {
-    if (e.target.value > 1 || e.target.value < 0) {
-      // To-DO: Show error message
-    } else {
-      setLTIDetails({ ...ltiDetails, score: e.target.value })
+    const value = e.target.value
+
+    if (value === '') {
+      setScoreError('')
+      setLTIDetails({ ...ltiDetails, score: value })
+      return
     }
+
+    const numValue = Number(value)
+
+    if (isNaN(numValue) || numValue > 1 || numValue < 0) {
+      setScoreError('Score must be a number between 0 and 1')
+      return
+    }
+
+    setScoreError('')
+    setLTIDetails({ ...ltiDetails, score: value })
   }
 
   const handleCheckChange = (e) => {
@@ -386,7 +408,7 @@ export default function LTIConfig () {
             {ltiDetails.consumerError && <h3>{ltiDetails.consumerError}</h3>}
             <TextField id="standard-basic" label="Consumer Key" defaultValue={consumerKey} onChange={handleConsumerKey} value={consumerKey} />
             <TextField style={{ marginLeft: '1%' }} id="standard-basic" label="Secret Key" defaultValue={secretKey} onChange={handleSecretKey} value={secretKey} />
-            <TextField style={{ marginLeft: '1%' }} id="standard-basic" label="Score" defaultValue={score} onChange={handleScore} value={score} disabled={!ltiDetails.scored} />
+            <TextField style={{ marginLeft: '1%' }} id="standard-basic" label="Score" defaultValue={score ?? ''} onChange={handleScore} value={score ?? ''} disabled={!ltiDetails.scored} error={!!scoreError} helperText={scoreError} />
             <FormControl style={{ marginTop: '1%' }} className={classes.formControl}>
               <InputLabel htmlFor="outlined-age-native-simple">Schematic</InputLabel>
               <Select
@@ -488,6 +510,16 @@ export default function LTIConfig () {
               href={`#/submission?id=${ltiDetails.modelSchematic.save_id}&version=${ltiDetails.modelSchematic.version}&branch=${ltiDetails.modelSchematic.branch}`}
             >
               Submissions
+            </Button>}
+          {configExists &&
+            <Button
+              style={{ marginLeft: '1%', marginTop: '1%', minWidth: 300 }}
+              disableElevation
+              color="primary"
+              variant="contained"
+              href={`#/analytics?id=${ltiDetails.id}`}
+            >
+              Analytics
             </Button>}
           {configExists && <Button
             style={{ marginLeft: '1%', marginTop: '1%', minWidth: 297 }}

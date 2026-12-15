@@ -72,11 +72,11 @@ export default function DashSidebar (props) {
         >
           <ListItemAvatar>
             <Avatar className={classes.purple}>
-              {auth.user.username.charAt(0).toUpperCase()}
+              {auth.user && auth.user.username ? auth.user.username.charAt(0).toUpperCase() : ''}
             </Avatar>
           </ListItemAvatar>
           <ListItemText
-            primary={auth.user.username}
+            primary={auth.user ? auth.user.username : ''}
             secondary={
               <React.Fragment>
                 <Typography
@@ -91,15 +91,7 @@ export default function DashSidebar (props) {
           />
         </ListItem>
 
-        <ListItem
-          component={RouterLink}
-          to="/dashboard/profile"
-          className={classes.sideItem}
-          button
-          divider
-        >
-          <ListItemText primary='My Profile' />
-        </ListItem>
+
         <ListItem
           component={RouterLink}
           to="/dashboard/schematics"
