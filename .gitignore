@@ -13,4 +13,7 @@ symbol_svgs
 postgres_data
 file_storage
 node_modules
-.claude
+esim-cloud-backend/celerybeat-schedule
+esim-cloud-backend/celerybeat.pid
+esim-cloud-backend/celerybeat-schedule
+esim-cloud-backend/celerybeat.pid

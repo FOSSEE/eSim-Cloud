@@ -21,6 +21,7 @@ import ResetPasswordConfirm from './pages/ResetPassword/Confirmation'
 import ChangePassword from './pages/Account/ChangePassword'
 import Submissions from './pages/SubmissionPage'
 import LTISetup from './pages/LTISetup'
+import Analytics from './pages/AnalyticsPage'
 import { useSelector, useDispatch } from 'react-redux'
 import { loadUser } from './redux/actions/index'
 import ProjectPage from './pages/ProjectPage'
@@ -124,6 +125,7 @@ function App () {
           <PrivateRoute path="/dashboard" component={Dashboard} />
           <PrivateRoute path="/submission" component={Submissions} />
           <PrivateRoute path="/lti" component = {LTISetup} />
+          <PrivateRoute path="/analytics" component={Analytics} />
           <PrivateRoute path="/account/change_password" component={ChangePassword} />
           <PublicRoute restricted={false} nav={true} component={NotFound} />
         </Switch>
