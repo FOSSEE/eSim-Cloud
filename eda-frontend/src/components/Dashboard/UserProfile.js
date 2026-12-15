@@ -81,8 +81,11 @@ function formatDate (dateStr) {
   if (!dateStr) return 'Never'
   const d = new Date(dateStr)
   return d.toLocaleDateString('en-IN', {
-    day: 'numeric', month: 'short', year: 'numeric',
-    hour: '2-digit', minute: '2-digit'
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
   })
 }
 
@@ -307,9 +310,7 @@ export default function UserProfile () {
 
         </CardContent>
       </Card>
-      
-      
-      
+
       <Dialog open={passwordDialog} onClose={() => setPasswordDialog(false)} maxWidth="sm" fullWidth>
         <DialogTitle>Change Password</DialogTitle>
         <DialogContent>
