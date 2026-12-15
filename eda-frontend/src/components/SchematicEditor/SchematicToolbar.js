@@ -87,6 +87,9 @@ import {
 import CreateProject from '../Project/CreateProject'
 import api from '../../utils/Api'
 import { importSCHFile } from './Helper/KiCadFileUtils'
+import { schematicStore } from './Canvas/schematicStore'
+import { generateLTspiceAsc } from './Helper/LtspiceExport'
+import { importKicadSchFile } from './TranslationLayer/importKicadSch'
 import SubmitResults from '../LTI/SubmitResults'
 
 // Req for Development
@@ -270,13 +273,14 @@ export default function SchematicToolbar ({
 
   const handleSave = (version, newSave, save_id) => {
     if (!newSave) {
-      window.location =
-        '#/editor?id=' +
-        window.location.href.split('id=')[1].substr(0, 36) +
-        '&version=' +
-        version +
-        '&branch=' +
-        window.location.href.split('branch=')[1].substr(0)
+      const hashIndex = window.location.href.indexOf('#')
+      const searchString = hashIndex !== -1 
+        ? window.location.href.slice(hashIndex).split('?')[1] 
+        : window.location.href.split('?')[1]
+      const query = searchString ? queryString.parse(searchString) : {}
+      const id = query.id || ''
+      const branch = query.branch ? decodeURI(query.branch) : 'master'
+      window.location = `#/editor?id=${id}&version=${version}&branch=${branch}`
       window.location.reload()
     } else {
       window.location =
@@ -487,17 +491,17 @@ export default function SchematicToolbar ({
       console.warn('[exportImage] Grid container or SVG not available — skipping thumbnail export.')
       return null
     }
-    const svg = rawSvg.cloneNode(true)
-    svg.removeAttribute('style')
-    svg.setAttribute('width', gridRef.current.scrollWidth)
-    svg.setAttribute('height', gridRef.current.scrollHeight)
-    const canvas = document.createElement('canvas')
-    canvas.width = gridRef.current.scrollWidth
-    canvas.height = gridRef.current.scrollHeight
-    canvas.style.width = canvas.width + 'px'
-    canvas.style.height = canvas.height + 'px'
-    const images = svg.getElementsByTagName('image')
     try {
+      const svg = rawSvg.cloneNode(true)
+      svg.removeAttribute('style')
+      svg.setAttribute('width', gridRef.current.scrollWidth)
+      svg.setAttribute('height', gridRef.current.scrollHeight)
+      const canvas = document.createElement('canvas')
+      canvas.width = gridRef.current.scrollWidth
+      canvas.height = gridRef.current.scrollHeight
+      canvas.style.width = canvas.width + 'px'
+      canvas.style.height = canvas.height + 'px'
+      const images = svg.getElementsByTagName('image')
       for (const image of images) {
         const href = image.getAttribute('xlink:href') || image.getAttribute('href')
         if (!href) continue
@@ -506,58 +510,75 @@ export default function SchematicToolbar ({
           image.setAttribute('href', href)
           continue
         }
-        const data = await fetch(href).then((v) => v.text())
-        image.removeAttribute('xlink:href')
-        image.setAttribute(
-          'href',
-          'data:image/svg+xml;base64,' + window.btoa(unescape(encodeURIComponent(data)))
-        )
+        try {
+          const data = await fetch(href).then((v) => v.text())
+          image.removeAttribute('xlink:href')
+          image.setAttribute(
+            'href',
+            'data:image/svg+xml;base64,' + window.btoa(unescape(encodeURIComponent(data)))
+          )
+        } catch (e) {
+          console.warn('Failed to fetch/encode image element:', href, e)
+        }
       }
-    } catch (err) {
-      console.warn('[exportImage] Failed to inline images:', err)
-    }
-    const ctx = canvas.getContext('2d')
-    ctx.mozImageSmoothingEnabled = true
-    ctx.webkitImageSmoothingEnabled = true
-    ctx.msImageSmoothingEnabled = true
-    ctx.imageSmoothingEnabled = true
-    const pixelRatio = window.devicePixelRatio || 1
-    ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0)
-    return new Promise((resolve) => {
-      if (type === 'SVG') {
-        const svgdata = new XMLSerializer().serializeToString(svg)
-        resolve('<?xml version="1.0" encoding="UTF-8"?>' + svgdata)
-        return
-      }
-      try {
-        const v = Canvg.fromString(ctx, svg.outerHTML)
-        v.render().then(() => {
-          let image = ''
-          if (type === 'JPG') {
-            const imgdata = ctx.getImageData(0, 0, canvas.width, canvas.height)
-            for (let i = 0; i < imgdata.data.length; i += 4) {
-              if (imgdata.data[i + 3] === 0) {
-                imgdata.data[i] = 255
-                imgdata.data[i + 1] = 255
-                imgdata.data[i + 2] = 255
-                imgdata.data[i + 3] = 255
-              }
-            }
-            ctx.putImageData(imgdata, 0, 0)
-            image = canvas.toDataURL('image/jpeg', 1.0)
-          } else if (type === 'PNG') {
-            image = canvas.toDataURL('image/png')
+      const ctx = canvas.getContext('2d')
+      ctx.mozImageSmoothingEnabled = true
+      ctx.webkitImageSmoothingEnabled = true
+      ctx.msImageSmoothingEnabled = true
+      ctx.imageSmoothingEnabled = true
+      const pixelRatio = window.devicePixelRatio || 1
+      ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0)
+
+      return new Promise((resolve) => {
+        if (type === 'SVG') {
+          try {
+            const svgdata = new XMLSerializer().serializeToString(svg)
+            resolve('<?xml version="1.0" encoding="UTF-8"?>' + svgdata)
+          } catch (err) {
+            resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
           }
-          resolve(image)
-        }).catch((err) => {
-          console.warn('[exportImage] Canvg render error:', err)
-          resolve(canvas.toDataURL('image/png'))
-        })
-      } catch (err) {
-        console.warn('[exportImage] Canvg fromString error:', err)
-        resolve(canvas.toDataURL('image/png'))
-      }
-    })
+          return
+        }
+        try {
+          const v = Canvg.fromString(ctx, svg.outerHTML)
+          v.render().then(() => {
+            try {
+              let image = ''
+              if (type === 'JPG') {
+                const imgdata = ctx.getImageData(0, 0, canvas.width, canvas.height)
+                for (let i = 0; i < imgdata.data.length; i += 4) {
+                  if (imgdata.data[i + 3] === 0) {
+                    imgdata.data[i] = 255
+                    imgdata.data[i + 1] = 255
+                    imgdata.data[i + 2] = 255
+                    imgdata.data[i + 3] = 255
+                  }
+                }
+                ctx.putImageData(imgdata, 0, 0)
+                image = canvas.toDataURL('image/jpeg', 1.0)
+              } else {
+                if (type === 'PNG') {
+                  image = canvas.toDataURL('image/png')
+                }
+              }
+              resolve(image)
+            } catch (innerErr) {
+              console.error('Inner Canvg render error:', innerErr)
+              resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
+            }
+          }).catch((renderErr) => {
+            console.error('Canvg render promise rejected:', renderErr)
+            resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
+          })
+        } catch (err) {
+          console.error('Canvg initialization error:', err)
+          resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
+        }
+      })
+    } catch (err) {
+      console.error('Global exportImage error:', err)
+      return Promise.resolve('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=')
+    }
   }
 
   // Download JPEG, PNG exported Image
@@ -575,8 +596,8 @@ export default function SchematicToolbar ({
     a.dispatchEvent(evt)
   }
 
-  // Download SVG image
-  function downloadText (data, options) {
+  // Download text-based file (SVG, SPICE netlist, etc.)
+  function downloadText (data, options, ext = '.svg') {
     const blob = new Blob(data, options)
     const evt = new MouseEvent('click', {
       view: window,
@@ -584,7 +605,7 @@ export default function SchematicToolbar ({
       cancelable: true
     })
     const a = document.createElement('a')
-    a.setAttribute('download', schSave.title + '_eSim_on_cloud.svg')
+    a.setAttribute('download', schSave.title + '_eSim_on_cloud' + ext)
     a.href = URL.createObjectURL(blob)
     a.target = '_blank'
     a.setAttribute('target', '_blank')
@@ -613,6 +634,155 @@ export default function SchematicToolbar ({
       exportImage('JPG').then((v) => {
         downloadImage(v, 'JPG')
       })
+    } else if (value === 'SPICE') {
+      // Generate SPICE netlist and download as .cir file (allows partial circuits)
+      let compNetlist
+      try {
+        compNetlist = GenerateNetList()
+      } catch (e) {
+        compNetlist = { models: '', main: '' }
+      }
+      if (!compNetlist) compNetlist = { models: '', main: '' }
+
+      let printToPlotControlBlock = ''
+      const ctrlblk = (netfile && netfile.controlBlock ? netfile.controlBlock : '').split('\n')
+      for (let line = 0; line < ctrlblk.length; line++) {
+        if (ctrlblk[line].includes('print')) {
+          printToPlotControlBlock += 'plot '
+          let cleanCode = ctrlblk[line].split('print ')[1]
+          cleanCode = cleanCode.split('>')[0]
+          printToPlotControlBlock += cleanCode + '\n'
+        } else {
+          printToPlotControlBlock += ctrlblk[line] + '\n'
+        }
+      }
+      const netlist =
+        ((netfile && netfile.title) || 'Untitled') + '\n\n' +
+        (compNetlist.models || '') + '\n' +
+        (compNetlist.main || '') + '\n' +
+        ((netfile && netfile.controlLine) || '') + '\n' +
+        printToPlotControlBlock + '\n'
+
+      downloadText([netlist], { type: 'text/plain;charset=utf-8;' }, '.cir')
+    } else if (value === 'PDF') {
+      // Generate PDF report (schematic + SPICE netlist)
+      exportImage('SVG').then((svgData) => {
+        if (!svgData) throw new Error('schematic canvas not ready')
+        const { jsPDF: JsPDF } = window.jspdf
+        const doc = new JsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' })
+        const pageWidth = doc.internal.pageSize.getWidth()
+        const pageHeight = doc.internal.pageSize.getHeight()
+
+        // Header
+        doc.setFontSize(18)
+        doc.setFont('helvetica', 'bold')
+        const title = (netfile && netfile.title) || 'Untitled Circuit'
+        doc.text(title, 40, 40)
+
+        doc.setFontSize(10)
+        doc.setFont('helvetica', 'normal')
+        doc.setTextColor(100)
+        const now = new Date().toLocaleString()
+        doc.text('Generated by eSim-Cloud   |   ' + now, 40, 58)
+        doc.setTextColor(0)
+
+        // Divider line
+        doc.setDrawColor(200)
+        doc.line(40, 68, pageWidth - 40, 68)
+
+        // Schematic image (SVG converted to image via canvas)
+        doc.setFontSize(12)
+        doc.setFont('helvetica', 'bold')
+        doc.text('Schematic', 40, 90)
+
+        // Convert SVG string to data URL
+        const svgBlob = new Blob([svgData], { type: 'image/svg+xml' })
+        const svgUrl = URL.createObjectURL(svgBlob)
+        const img = new Image()
+        img.onload = () => {
+          const canvas = document.createElement('canvas')
+          canvas.width = 1200
+          canvas.height = 700
+          const ctx = canvas.getContext('2d')
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(0, 0, canvas.width, canvas.height)
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          const pngData = canvas.toDataURL('image/png')
+
+          const imgWidth = pageWidth - 80
+          const imgHeight = 350
+          doc.addImage(pngData, 'PNG', 40, 100, imgWidth, imgHeight)
+
+          // Netlist section on next page
+          doc.addPage()
+          doc.setFontSize(14)
+          doc.setFont('helvetica', 'bold')
+          doc.text('SPICE Netlist', 40, 40)
+
+          doc.setDrawColor(200)
+          doc.line(40, 50, pageWidth - 40, 50)
+
+          // Build netlist text (same logic as SPICE export)
+          let compNetlist
+          try {
+            compNetlist = GenerateNetList()
+          } catch (e) {
+            compNetlist = { models: '', main: '' }
+          }
+          if (!compNetlist) compNetlist = { models: '', main: '' }
+
+          let printToPlotControlBlock = ''
+          const ctrlblk = (netfile && netfile.controlBlock ? netfile.controlBlock : '').split('\n')
+          for (let line = 0; line < ctrlblk.length; line++) {
+            if (ctrlblk[line].includes('print')) {
+              printToPlotControlBlock += 'plot '
+              let cleanCode = ctrlblk[line].split('print ')[1]
+              cleanCode = cleanCode.split('>')[0]
+              printToPlotControlBlock += cleanCode + '\n'
+            } else {
+              printToPlotControlBlock += ctrlblk[line] + '\n'
+            }
+          }
+          const netlist =
+            title + '\n\n' +
+            (compNetlist.models || '') + '\n' +
+            (compNetlist.main || '') + '\n' +
+            ((netfile && netfile.controlLine) || '') + '\n' +
+            printToPlotControlBlock + '\n'
+
+          doc.setFontSize(9)
+          doc.setFont('courier', 'normal')
+          const netlistLines = doc.splitTextToSize(netlist, pageWidth - 80)
+          doc.text(netlistLines, 40, 70)
+
+          // Footer on each page
+          const totalPages = doc.internal.getNumberOfPages()
+          for (let p = 1; p <= totalPages; p++) {
+            doc.setPage(p)
+            doc.setFontSize(8)
+            doc.setFont('helvetica', 'normal')
+            doc.setTextColor(150)
+            doc.text('eSim-Cloud   |   Page ' + p + ' of ' + totalPages, pageWidth - 40, pageHeight - 20, { align: 'right' })
+            doc.setTextColor(0)
+          }
+
+          doc.save(title + '_eSim_on_cloud.pdf')
+          URL.revokeObjectURL(svgUrl)
+        }
+        img.src = svgUrl
+      }).catch((e) => {
+        console.error('PDF export error:', e)
+        alert('Failed to generate PDF: ' + e.message)
+      })
+    } else if (value === 'LTSPICE') {
+      // Generate LTspice .asc file
+      try {
+        const ascText = generateLTspiceAsc(schematicStore.getState())
+        downloadText([ascText], { type: 'text/plain;charset=utf-8;' }, '.asc')
+      } catch (e) {
+        console.error('LTspice export error:', e)
+        alert('Failed to generate LTspice file: ' + e.message)
+      }
     }
   }
 
@@ -724,17 +894,49 @@ export default function SchematicToolbar ({
   const handleKicadFileUpload = () => {
     const fileSelector = document.createElement('input')
     fileSelector.setAttribute('type', 'file')
-    fileSelector.setAttribute('accept', '.sch')
+    // Legacy .sch may bring its -cache.lib along for exact pins/placeholders
+    fileSelector.setAttribute('accept', '.sch,.kicad_sch,.lib')
+    fileSelector.setAttribute('multiple', 'multiple')
     fileSelector.click()
-    fileSelector.addEventListener('change', function (event) {
-      var reader = new FileReader()
-      var filename = event.target.files[0].name
-      if (filename.slice(filename.length - 3) === 'sch') {
-        reader.onload = async (e) => {
-          importSCHFile(e.target.result)
+    fileSelector.addEventListener('change', async function (event) {
+      const files = [...event.target.files]
+      const readText = (f) => new Promise((resolve, reject) => {
+        const r = new FileReader()
+        r.onload = (e) => resolve(e.target.result)
+        r.onerror = reject
+        r.readAsText(f)
+      })
+      const schV6 = files.find((f) => f.name.endsWith('.kicad_sch'))
+      const schLegacy = files.find((f) => f.name.endsWith('.sch'))
+      const cacheLib = files.find((f) => f.name.endsWith('.lib'))
+      try {
+        let summary = null
+        if (schV6) {
+          summary = await importKicadSchFile(await readText(schV6))
+        } else if (schLegacy) {
+          summary = await importSCHFile(
+            await readText(schLegacy),
+            cacheLib ? await readText(cacheLib) : undefined
+          )
+        } else {
+          return
         }
-        reader.readAsText(event.target.files[0])
+        let msg = `Imported ${summary.placed} components, ${summary.wired} wires (${summary.nets} nets).`
+        if (summary.placeholders && summary.placeholders.length) {
+          msg += ` Placeholders (not in library): ${summary.placeholders.join(', ')}.`
+        }
+        if (summary.skipped.length) {
+          msg += ` Skipped: ${summary.skipped.join(', ')}.`
+          if (schLegacy && !cacheLib) {
+            msg += ' Tip: select the project\'s -cache.lib together with the .sch to import these as placeholders.'
+          }
+        }
+        setMessage(msg)
+      } catch (err) {
+        console.error('KiCad import failed', err)
+        setMessage('Could not import KiCad schematic: ' + err.message)
       }
+      handleSnacClick()
     })
   }
 
