@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from 'react'
 import { HashRouter, Switch, Route, Redirect } from 'react-router-dom'
 import CircularProgress from '@material-ui/core/CircularProgress'
+import ModelBuilder from './components/ModelBuilder/ModelBuilder'
 
 import Navbar from './components/Shared/Navbar'
 import Home from './pages/Home'
@@ -123,6 +124,7 @@ function App () {
           <PrivateRoute path="/submission" component={Submissions} />
           <PrivateRoute path="/lti" component = {LTISetup} />
           <PrivateRoute path="/account/change_password" component={ChangePassword} />
+          <PublicRoute exact path="/model-builder" restricted={false} nav={true} component={ModelBuilder} />
           <PublicRoute restricted={false} nav={true} component={NotFound} />
         </Switch>
       </HashRouter>
