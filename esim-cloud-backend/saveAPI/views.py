@@ -75,10 +75,10 @@ class StateSaveView(APIView):
                     branch=request.data["branch"])
                 serializer = StateSaveSerializer(data=request.data)
                 if serializer.is_valid():
-                    queryset.name = serializer.data["name"]
-                    queryset.description = serializer.data["description"]
+                    queryset.name = serializer.validated_data["name"]
+                    queryset.description = serializer.validated_data["description"]
                     queryset.save()
-                    response = serializer.data
+                    response = StateSaveSerializer(queryset).data
                     response['duplicate'] = True
                     response['owner'] = queryset.owner.username
                     return Response(response)
@@ -485,14 +485,14 @@ class DeleteCircuit(APIView):
                 save_id=save_id,
                 owner=self.request.user
             )
-            if queryset[0].project is None:
-                queryset.delete()
-                return Response(data=None, status=status.HTTP_204_NO_CONTENT)
-            else:
-                return Response(data=None, status=status.HTTP_400_BAD_REQUEST)
-        except StateSave.DoesNotExist:
-            return Response({"error": "circuit not found"},
-                            status=status.HTTP_404_NOT_FOUND)
+            if not queryset.exists():
+                return Response({"error": "circuit not found"},
+                                status=status.HTTP_404_NOT_FOUND)
+            queryset.delete()
+            return Response(data=None, status=status.HTTP_204_NO_CONTENT)
+        except Exception as e:
+            return Response({"error": str(e)},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class GalleryView(APIView):
