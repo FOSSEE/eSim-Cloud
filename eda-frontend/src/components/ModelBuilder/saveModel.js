@@ -16,7 +16,7 @@ export async function saveCustomModel ({ name, modelType, spiceText }) {
   formData.append('name', trimmedName)
   formData.append('model_type', modelType)
 
-  const token = localStorage.getItem('esim_token')
+  const token = localStorage.getItem('esim_auth_token') || localStorage.getItem('esim_token')
   const config = { headers: {} }
   if (token) config.headers.Authorization = `Token ${token}`
 
