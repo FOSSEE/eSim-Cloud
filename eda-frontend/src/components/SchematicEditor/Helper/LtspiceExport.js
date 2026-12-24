@@ -8,6 +8,7 @@
  */
 
 import { pinAbsolutePosition } from '../Canvas/geometry'
+import { powerNetName } from '../Canvas/dsuNetlist'
 
 // eSim component name -> LTspice symbol
 const LTSPICE_SYMBOL_MAP = {
@@ -38,8 +39,6 @@ const LTSPICE_PREFIX_MAP = {
   D: 'diode'
 }
 
-const POWER_SYMBOLS = ['PWR', 'GND']
-
 export function ltspiceSymbolFor (comp) {
   if (LTSPICE_SYMBOL_MAP[comp.name] !== undefined) return LTSPICE_SYMBOL_MAP[comp.name]
   const upperName = (comp.name || '').toUpperCase()
@@ -52,11 +51,11 @@ export function ltspiceSymbolFor (comp) {
 // LTspice works on a 16-unit grid; the canvas uses an 8-unit grid
 const toAscCoord = (v) => Math.round((v || 0) / 8) * 16
 
-// GND -> node 0; any other supply (VCC, +5V, ...) keeps its name as the net
-function flagNetName (comp) {
-  const name = (comp.name || '').toUpperCase()
-  if (!name || name === 'GND' || name === 'GNDA' || name === 'GNDD' || name === 'EARTH') return '0'
-  return comp.name.replace(/\s+/g, '_')
+function flagNetName (name) {
+  if (name === 'GND') return '0'
+  // Escape whitespace without colliding with underscores or literal escapes.
+  if (name === '0') return '%30'
+  return name.replace(/[%\s]/g, encodeURIComponent)
 }
 
 /**
@@ -79,14 +78,15 @@ export function generateLTspiceAsc (doc) {
 
   for (const comp of components) {
     // KiCad PWR_FLAG (FLG) is an ERC marker only and is not exported
-    if (!POWER_SYMBOLS.includes(comp.symbol)) continue
+    const rail = powerNetName(comp)
+    if (!rail) continue
     const pin = (comp.pins && comp.pins[0]) ? pinAbsolutePosition(comp, comp.pins[0]) : { x: comp.x, y: comp.y }
-    output.push(`FLAG ${toAscCoord(pin.x)} ${toAscCoord(pin.y)} ${flagNetName(comp)}`)
+    output.push(`FLAG ${toAscCoord(pin.x)} ${toAscCoord(pin.y)} ${flagNetName(rail)}`)
   }
 
   let sequence = 1
   for (const comp of components) {
-    if (comp.symbol === 'FLG' || POWER_SYMBOLS.includes(comp.symbol)) continue
+    if (comp.symbol === 'FLG' || powerNetName(comp) !== null) continue
     const props = comp.properties || {}
     const rotation = ((Math.round((comp.rotation || 0) / 90) * 90) % 360 + 360) % 360
     output.push(`SYMBOL ${ltspiceSymbolFor(comp)} ${toAscCoord(comp.x)} ${toAscCoord(comp.y)} R${rotation}`)

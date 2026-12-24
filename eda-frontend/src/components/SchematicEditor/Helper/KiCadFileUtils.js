@@ -387,22 +387,16 @@ const loadComponents = async (instructions, defs) => {
       placed = schematicStore.getComponent(id)
     } else if (def) {
       // Not in the library — place an exact-pin placeholder from the cache lib.
-      // KiCad references starting with '#' (power symbols, PWR_FLAG) are
-      // virtual and must never reach the SPICE netlist — a bare "FLG1 0"
-      // line segfaults ngspice. eSim's plot_* symbols are display-only
-      // probes, equally not simulatable. Virtual symbols get 'FLG': the
-      // netlist compiler skips it WITHOUT marking the net as ground —
-      // 'PWR' pins turn their whole net into node 0, which grounded every
-      // plotted net and shorted the sources feeding them. Only genuine
-      // ground symbols (GND*) may anchor node 0 via 'PWR'.
+      // Keep #PWR rails as global labels. Other virtual symbols (PWR_FLAG,
+      // plot probes) must neither join nets nor emit a SPICE device.
       const virtual = def.reference.startsWith('#') || /^plot/i.test(def.name)
-      const grounding = /^gnd/i.test(def.name)
+      const power = def.reference === '#PWR'
       const ph = buildPlaceholder(comp, def)
       const props = placeholderProperties(def, comp.reference)
       if (comp.value && props.VALUE !== undefined) props.VALUE = comp.value
       const id = schematicStore.addComponent({
         ...ph,
-        symbol: virtual ? (grounding ? 'PWR' : 'FLG') : (def.reference || 'U'),
+        symbol: virtual ? (power ? 'PWR' : 'FLG') : (def.reference || 'U'),
         rotation: 0, // transform baked into the pin offsets
         compObject: { name: def.name, placeholder: true },
         properties: props

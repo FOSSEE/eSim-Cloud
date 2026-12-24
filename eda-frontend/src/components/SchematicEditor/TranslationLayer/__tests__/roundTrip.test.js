@@ -108,6 +108,20 @@ describe('imported schematic survives save -> reload', () => {
     })
   })
 
+  it('keeps rescued #PWR supplies as global rails when only the cache library resolves them', async () => {
+    const lookup = jest.spyOn(api, 'get').mockResolvedValue({ data: [] })
+    try {
+      const sheet = read('RC.sch').replace(/GND/g, 'VCC-RESCUE-RC')
+      const cache = read('standard-slice.lib').replace(/GND/g, 'VCC-RESCUE-RC')
+      await importSCHFile(sheet, cache)
+      const doc = fromLegacyXml(toLegacyXml(schematicStore.getState()))
+      expect(doc.components).toContainEqual(expect.objectContaining({ name: 'VCC-RESCUE-RC', symbol: 'PWR' }))
+      expect(compileNetlist(doc).errorMsg).toBe('Ground not connected')
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
   it('RC.sch: netlist identical after toLegacyXml/fromLegacyXml round-trip', async () => {
     await importSCHFile(read('RC.sch'))
     const before = schematicStore.getState()

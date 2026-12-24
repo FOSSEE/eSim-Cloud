@@ -72,7 +72,7 @@ export function buildComponentCanvasLabel (baseName, properties) {
 /**
  * Build the SPICE netlist from the current canvas state.
  * Output shape matches the legacy exporter:
- * @returns {Object} { models, main, componentlist, nodelist }
+ * @returns {Object} { models, main, componentlist, nodelist, errorMsg }
  */
 export function buildNetlistFromGraph () {
   const compiled = annotate()
@@ -85,6 +85,7 @@ export function buildNetlistFromGraph () {
   schematicStore.setNodeNames(nodeNames)
 
   return {
+    errorMsg: compiled.errorMsg,
     models: compiled.models,
     main: compiled.main,
     componentlist: compiled.componentlist,

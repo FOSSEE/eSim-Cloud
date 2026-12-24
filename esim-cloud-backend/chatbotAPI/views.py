@@ -22,10 +22,13 @@ from django.conf import settings
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from rest_framework.exceptions import NotAuthenticated, Throttled
 from rest_framework.permissions import AllowAny
 from rest_framework import status
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
+
+from .models import GeminiQuota
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +72,12 @@ def try_ollama(message: str):
         return None
     return None
 
-def try_gemini(message: str):
-    print('[ChatAPI] Calling Gemini API for user message:', message[:50])
+def try_gemini(message: str, user):
     api_key = getattr(settings, 'GEMINI_API_KEY', '').strip()
     if not api_key:
         return None
+    if not user.is_authenticated:
+        raise NotAuthenticated('Sign in to use Gemini.')
 
     payload = {
         'system_instruction': {
@@ -88,11 +92,16 @@ def try_gemini(message: str):
         }
     }
 
+    # Charge before sending, including timeouts and failed responses.
+    wait = GeminiQuota.reserve(user)
+    if wait:
+        raise Throttled(wait=wait, detail='Gemini request limit reached.')
     try:
         resp = http_requests.post(
             _GEMINI_URL,
             params={'key': api_key},
             json=payload,
+            allow_redirects=False,
             timeout=15,
         )
         resp.raise_for_status()
@@ -108,7 +117,7 @@ def try_gemini(message: str):
             logger.info('[chatbotAPI] Gemini reply generated successfully')
             return reply
     except Exception as exc:
-        logger.warning('[chatbotAPI] Gemini unavailable (%s)', exc)
+        logger.warning('[chatbotAPI] Gemini unavailable (%s)', type(exc).__name__)
         return None
     return None
 
@@ -205,10 +214,9 @@ class ChatMessageView(APIView):
         operation_description=(
             'Sends a user message to the embedded circuit-debugging '
             'assistant. Backend priority: local **Ollama** (if reachable) '
-            '→ **Gemini** (if `GEMINI_API_KEY` configured) → rule-based '
+            '→ **Gemini** (if configured, sign-in and per-user limit apply) → rule-based '
             'keyword matcher for common ngspice errors (floating node, '
-            'singular matrix, missing ground, ...). Always returns 200 '
-            'with a `reply` — the fallback never fails.'),
+            'singular matrix, missing ground, ...).'),
         request_body=openapi.Schema(
             type=openapi.TYPE_OBJECT,
             required=['message'],
@@ -233,6 +241,8 @@ class ChatMessageView(APIView):
                     properties={'reply': openapi.Schema(
                         type=openapi.TYPE_STRING)})),
             400: 'message field is required',
+            401: 'Sign in to use Gemini',
+            429: 'Gemini request limit reached',
         })
     def post(self, request, *args, **kwargs):
         message = (request.data.get('message') or '').strip()
@@ -251,8 +261,8 @@ class ChatMessageView(APIView):
 
         reply = try_ollama(user_content)
         if reply is None:
-            reply = try_gemini(user_content)
-        
+            reply = try_gemini(user_content, request.user)
+
         if reply is None:
             reply = get_rule_based_reply(message)
 

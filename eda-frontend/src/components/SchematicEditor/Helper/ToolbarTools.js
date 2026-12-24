@@ -144,17 +144,8 @@ export function ErcCheck () {
 // ERC check used by the netlist generator; returns boolean
 export function ErcCheckNets () {
   const result = checkNetlistErc()
-  if (result.vertexCount === 0) {
-    alert('No Component added')
-    return false
-  } else if (result.pinNC !== 0) {
-    alert('Pins not connected')
-    return false
-  } else if (result.ground === 0) {
-    alert('Ground not connected')
-    return false
-  }
-  return result.errorCount === 0
+  if (result.errorMsg) alert(result.errorMsg)
+  return result.isValid
 }
 
 /**
@@ -189,11 +180,7 @@ export function GetProbeNodes () {
 
 // Generate netlist text and publish it to redux
 export function GenerateNetList () {
-  const erc = ErcCheckNets()
-  if (erc === false) {
-    alert('ERC check failed')
-    return
-  }
+  if (!ErcCheckNets()) return
   const netobj = buildNetlistFromGraph()
   store.dispatch({ type: actions.SET_MODEL, payload: { model: netobj.models } })
   store.dispatch({ type: actions.SET_NETLIST, payload: { netlist: netobj.main } })
