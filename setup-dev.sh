@@ -3,8 +3,8 @@
 # setup-dev.sh: one-shot local setup for eSim-Cloud.
 #
 # From a fresh clone this script:
-#   1. checks prerequisites (Docker, Compose, disk, RAM, free ports)
-#   2. creates .env if missing (random DB passwords)
+#   1. creates .env from .env.example if missing (random local secrets)
+#   2. checks prerequisites (Docker or Podman, Compose, disk, RAM, free ports)
 #   3. builds all containers
 #   4. starts Postgres + Redis and waits until Postgres is ready
 #   5. applies migrations, collects static files
@@ -48,7 +48,7 @@ ENV_FILE=".env"
 MIN_DISK_GB=15          # images + node_modules for two frontends
 MIN_RAM_GB=4
 HTTP_PORT=""            # set by --port, else reused from the running stack, else 80
-SIDE_PORTS=(3000 4200 8000)
+SIDE_PORTS=()
 ADMIN_USER="admin"
 ADMIN_PASS="admin"      # dev-only default, same as esim-cloud-backend/migrations.sh
 DB_WAIT_SECS=180
@@ -104,25 +104,59 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ---------------------------------------------------------------------------
+# Container engine: Docker, or rootless Podman when Docker is not installed.
+# With Podman, every `docker ...` call below runs `podman ...` instead.
+# ---------------------------------------------------------------------------
+select_engine() {
+  ENGINE=docker
+  if [[ "$(env_default ESIM_ENGINE auto)" == podman ]] || ! command -v docker >/dev/null 2>&1; then
+    command -v podman >/dev/null 2>&1 || die "Install Docker or Podman first."
+    ENGINE=podman
+    docker() { podman "$@"; }
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Compose detection
 # ---------------------------------------------------------------------------
 COMPOSE=()
 detect_compose() {
-  if docker compose version >/dev/null 2>&1; then
+  if [[ "$ENGINE" == podman ]]; then
+    command -v podman-compose >/dev/null 2>&1 \
+      || die "podman-compose not found. Install it: pip install --user podman-compose"
+    COMPOSE=(podman-compose)
+  elif docker compose version >/dev/null 2>&1; then
     COMPOSE=(docker compose)
   elif command -v docker-compose >/dev/null 2>&1; then
     COMPOSE=(docker-compose)
   else
     die "Docker Compose not found. Install the Compose plugin: https://docs.docker.com/compose/install/"
   fi
+  COMPOSE_NAME="${COMPOSE[*]}"
   COMPOSE+=(-f "$COMPOSE_FILE" --env-file "$ENV_FILE")
+  PROJECT_NAME="$(env_default COMPOSE_PROJECT_NAME "")"
+  if [[ -n "$PROJECT_NAME" ]]; then
+    COMPOSE+=(-p "$PROJECT_NAME")
+  else
+    PROJECT_NAME="$(basename "$ROOT_DIR" | tr '[:upper:]' '[:lower:]')"
+  fi
 }
 dc() { "${COMPOSE[@]}" "$@"; }
+
+# Container id of a compose service (podman-compose's `ps` takes no service name).
+service_id() {
+  if [[ "$ENGINE" == podman ]]; then
+    docker ps -aq --filter "label=com.docker.compose.project=$PROJECT_NAME" \
+      --filter "label=com.docker.compose.service=$1" 2>/dev/null | head -n1
+  else
+    dc ps -q "$1" 2>/dev/null | head -n1
+  fi
+}
 
 # True if the service's container is running (works with Compose v1 and v2).
 is_running() {
   local id
-  id="$(dc ps -q "$1" 2>/dev/null | head -n1)"
+  id="$(service_id "$1")"
   [[ -n "$id" ]] && [[ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == "true" ]]
 }
 
@@ -130,31 +164,45 @@ is_running() {
 env_get() {
   local key="$1"
   [[ -f "$ENV_FILE" ]] || return 0
-  grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*$//'
+  { grep -E "^[[:space:]]*${key}=" "$ENV_FILE" || true; } | tail -n1 | cut -d= -f2- | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*$//'
+}
+
+# Shell overrides take precedence over the file, including for older .env files
+# that predate the optional port and engine settings.
+env_default() {
+  local value="${!1:-$(env_get "$1")}"
+  printf '%s' "${value:-$2}"
 }
 
 # Host port nginx is currently published on (empty if not running).
 running_http_port() {
   local id
-  id="$(dc ps -q nginx 2>/dev/null | head -n1)"
+  id="$(service_id nginx)"
   [[ -n "$id" ]] || return 0
+  [[ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == "true" ]] || return 0
   docker port "$id" 80/tcp 2>/dev/null | head -n1 | sed 's/.*://'
 }
 
 # Decide the HTTP port and export the variables compose substitutes.
 resolve_port() {
+  local p used=""
+  ESIM_EDA_PORT="$(env_default ESIM_EDA_PORT 3000)"
+  ESIM_ARDUINO_PORT="$(env_default ESIM_ARDUINO_PORT 4200)"
+  ESIM_DJANGO_PORT="$(env_default ESIM_DJANGO_PORT 8000)"
+  export ESIM_EDA_PORT ESIM_ARDUINO_PORT ESIM_DJANGO_PORT
+  SIDE_PORTS=("$ESIM_EDA_PORT" "$ESIM_ARDUINO_PORT" "$ESIM_DJANGO_PORT")
   if [[ -z "$HTTP_PORT" ]]; then
     HTTP_PORT="$(running_http_port)"
-    HTTP_PORT="${HTTP_PORT:-${ESIM_HTTP_PORT:-80}}"
+    HTTP_PORT="${HTTP_PORT:-$(env_default ESIM_HTTP_PORT 80)}"
   fi
-  [[ "$HTTP_PORT" =~ ^[0-9]+$ ]] && (( HTTP_PORT >= 1 && HTTP_PORT <= 65535 )) \
-    || die "Invalid port: $HTTP_PORT"
-  if (( HTTP_PORT < 1024 )) && [[ "$HTTP_PORT" != 80 ]]; then
+  for p in "$HTTP_PORT" "${SIDE_PORTS[@]}"; do
+    [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) || die "Invalid host port"
+    [[ " $used " != *" $p "* ]] || die "Duplicate host port $p"
+    used+=" $p"
+  done
+  if (( HTTP_PORT < 1024 )) && [[ "$HTTP_PORT" != 80 && "$ENGINE" == docker ]]; then
     warn "Port $HTTP_PORT is privileged; rootless Docker may refuse it"
   fi
-  for p in "${SIDE_PORTS[@]}"; do
-    [[ "$HTTP_PORT" != "$p" ]] || die "Port $p is used internally (3000/4200/8000); pick another --port"
-  done
   if [[ "$HTTP_PORT" == 80 ]]; then BASE_URL="http://localhost"; else BASE_URL="http://localhost:${HTTP_PORT}"; fi
   # Shell variables take precedence over --env-file for compose substitution.
   export ESIM_HTTP_PORT="$HTTP_PORT"
@@ -163,12 +211,42 @@ resolve_port() {
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
+# Rootless Podman cannot publish ports below net.ipv4.ip_unprivileged_port_start
+# (1024 by default), so nginx on port 80 would never start. Lower the limit to
+# the HTTP port and persist it, so sudo is needed only on the first run.
+SYSCTL_PORT_KEY="net.ipv4.ip_unprivileged_port_start"
+SYSCTL_PORT_CONF="/etc/sysctl.d/99-esim-cloud.conf"
+allow_low_port() {
+  local p="$1" start
+  [[ "$ENGINE" == podman && $EUID -ne 0 ]] || return 0
+  start="$(sysctl -n "$SYSCTL_PORT_KEY" 2>/dev/null || echo 1024)"
+  (( p >= start )) && return 0
+  warn "Rootless Podman cannot publish port $p ($SYSCTL_PORT_KEY=$start); lowering it to $p (needs sudo)"
+  if ! sudo -n true 2>/dev/null && [[ ! -t 0 ]]; then
+    die "sudo needs a password but there is no terminal. Run once in a terminal:
+       sudo sysctl -w $SYSCTL_PORT_KEY=$p && echo $SYSCTL_PORT_KEY=$p | sudo tee $SYSCTL_PORT_CONF
+     or use an unprivileged port: --port 8080"
+  fi
+  sudo sysctl -w "$SYSCTL_PORT_KEY=$p" >/dev/null
+  echo "$SYSCTL_PORT_KEY=$p" | sudo tee "$SYSCTL_PORT_CONF" >/dev/null
+  ok "Port $p allowed for rootless containers (saved in $SYSCTL_PORT_CONF)"
+}
+
+# Container publishing a host port, if any (Podman has no publish= filter).
+container_on_port() {
+  if [[ "$ENGINE" == podman ]]; then
+    docker ps --format '{{.ID}} {{.Ports}}' | grep -E "[:]$1->" | awk '{print $1}' | head -n1
+  else
+    docker ps -q --filter "publish=$1" | head -n1
+  fi
+}
+
 # Report (and optionally stop) whatever still listens on a port.
 free_port() {
   local p="$1" cid pid cmd answer
   port_busy "$p" || { ok "Port $p is free"; return 0; }
 
-  cid="$(docker ps -q --filter "publish=$p" | head -n1)"
+  cid="$(container_on_port "$p")"
   if [[ -n "$cid" ]]; then
     warn "Port $p is held by container $(docker inspect -f '{{.Name}}' "$cid" | sed 's#^/##') ($cid)"
     if (( ! ASSUME_YES )); then
@@ -202,33 +280,40 @@ free_port() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Prerequisites
+# 2. Prerequisites
 # ---------------------------------------------------------------------------
 check_prereqs() {
   step "Checking prerequisites"
 
   [[ -f "$COMPOSE_FILE" ]] || die "$COMPOSE_FILE not found. Run this from the repo root."
   command -v git >/dev/null    || die "git is not installed."
-  command -v docker >/dev/null || die "Docker is not installed: https://docs.docker.com/engine/install/"
+  command -v docker >/dev/null || die "Docker (or Podman) is not installed: https://docs.docker.com/engine/install/"
   command -v curl >/dev/null   || die "curl is not installed."
 
-  if ! docker info >/dev/null 2>&1; then
-    if [[ "$(uname -s)" == "Linux" ]] && ! groups | grep -qw docker && [[ $EUID -ne 0 ]]; then
-      die "Cannot talk to the Docker daemon. Add yourself to the docker group:
+  if [[ "$ENGINE" == podman ]]; then
+    docker info >/dev/null 2>&1 || die "Podman is not working. Check: podman info"
+    ok "Podman $(docker version --format '{{.Client.Version}}' 2>/dev/null)"
+  else
+    if ! docker info >/dev/null 2>&1; then
+      if [[ "$(uname -s)" == "Linux" ]] && ! groups | grep -qw docker && [[ $EUID -ne 0 ]]; then
+        die "Cannot talk to the Docker daemon. Add yourself to the docker group:
        sudo usermod -aG docker \$USER && newgrp docker
      or start the daemon: sudo systemctl start docker"
+      fi
+      die "Docker daemon is not running. Start Docker and re-run."
     fi
-    die "Docker daemon is not running. Start Docker and re-run."
+    ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
   fi
-  ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
 
   detect_compose
-  ok "Compose: ${COMPOSE[0]}${COMPOSE[1]:+ ${COMPOSE[1]}}"
+  ok "Compose: $COMPOSE_NAME"
   resolve_port
+  allow_low_port "$HTTP_PORT"
 
-  # Disk space where Docker stores data (fall back to repo dir).
-  local docker_root avail_kb avail_gb
-  docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  # Disk space where images are stored (fall back to repo dir).
+  local docker_root avail_kb avail_gb root_fmt='{{.DockerRootDir}}'
+  [[ "$ENGINE" == podman ]] && root_fmt='{{.Store.GraphRoot}}'
+  docker_root="$(docker info --format "$root_fmt" 2>/dev/null || true)"
   [[ -d "$docker_root" ]] || docker_root="$ROOT_DIR"
   avail_kb="$(df -Pk "$docker_root" 2>/dev/null | awk 'NR==2{print $4}')"
   avail_gb=$(( ${avail_kb:-0} / 1024 / 1024 ))
@@ -259,12 +344,11 @@ check_prereqs() {
   ours="$(dc ps --format '{{.Ports}}' 2>/dev/null || true)"
   old_http="$(running_http_port)"
   for p in "${ports[@]}"; do
-    if grep -qE "(0\.0\.0\.0|\[::\]|:::?):${p}->" <<<"$ours"; then continue; fi
+    if grep -qE "(0\.0\.0\.0|127\.0\.0\.1|\[::\]|:::?):${p}->" <<<"$ours"; then continue; fi
     if port_busy "$p"; then busy+=("$p"); fi
   done
   if (( ${#busy[@]} )); then
-    die "Port(s) ${busy[*]} already in use. Free them with: ./setup-dev.sh --down --port <n>
-     or choose another HTTP port with --port <n>."
+    die "Port(s) ${busy[*]} already in use. Choose free ESIM_*_PORT values or use --port for HTTP."
   fi
   if [[ -n "$old_http" && "$old_http" != "$HTTP_PORT" ]]; then
     ok "Moving the app from port $old_http to $HTTP_PORT"
@@ -278,70 +362,40 @@ check_prereqs() {
 }
 
 # ---------------------------------------------------------------------------
-# 2. .env
+# 1. .env
 # ---------------------------------------------------------------------------
-rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-24}"; }
+# Read a fixed amount so pipefail cannot turn a short read into SIGPIPE.
+rand() { od -v -An -N "${1:-24}" -tx1 /dev/urandom | tr -d '[:space:]'; }
 
 ensure_env() {
   step "Checking $ENV_FILE"
   if [[ ! -f "$ENV_FILE" ]]; then
-    local db_pass; db_pass="$(rand 24)"
-    cat >"$ENV_FILE" <<EOF
-# Generated by setup-dev.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Local development only.
-PYTHONUNBUFFERED=True
-DJANGO_DEBUG=True
-SECRET_KEY=$(rand 50)
-
-# Django DB settings (must match the POSTGRES_* values below)
-SQL_ENGINE=django.db.backends.postgresql
-SQL_HOST=db
-SQL_PORT=5432
-SQL_DATABASE=esimcloud_db
-SQL_USER=esim
-SQL_PASSWORD=${db_pass}
-
-# Postgres container
-POSTGRES_DB=esimcloud_db
-POSTGRES_USER=esim
-POSTGRES_PASSWORD=${db_pass}
-
-# MySQL (only if you switch the db service to MySQL)
-MYSQL_DATABASE=esimcloud_db
-MYSQL_USER=esim
-MYSQL_PASSWORD=${db_pass}
-MYSQL_ROOT_PASSWORD=$(rand 24)
-TAG_MYSQL=8.0
-
-TAG_REDIS=alpine3.11
-GUNICORN_WORKERS=2
-CELERY_WORKERS=2
-
-EDA_PUBLIC_URL=http://localhost/eda
-ARDUINO_BASE_HREF=/arduino/
-POST_ACTIVATE_REDIRECT_URL=http://localhost/
-
-# Optional integrations (leave empty to disable)
-SOCIAL_AUTH_GOOGLE_OAUTH2_KEY=
-SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET=
-GOOGLE_OAUTH_REDIRECT_URI=http://localhost/api/auth/google-callback
-EMAIL_HOST=smtp.gmail.com
-EMAIL_HOST_USER=
-EMAIL_HOST_PASSWORD=
-EMAIL_PORT=587
-EMAIL_USE_TLS=True
-GEMINI_API_KEY=
-EOF
-    chmod 600 "$ENV_FILE"
-    ok "Created $ENV_FILE with random DB passwords"
+    [[ -r .env.example ]] || die "Missing or unreadable .env.example"
+    local db_pass secret root_pass
+    db_pass="$(rand)"
+    secret="$(rand 32)"
+    root_pass="$(rand)"
+    # noclobber also protects a file created concurrently by another run.
+    (
+      umask 077
+      set -C
+      sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$secret/" \
+          -e "s/^SQL_PASSWORD=.*/SQL_PASSWORD=$db_pass/" \
+          -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$db_pass/" \
+          -e "s/^MYSQL_PASSWORD=.*/MYSQL_PASSWORD=$db_pass/" \
+          -e "s/^MYSQL_ROOT_PASSWORD=.*/MYSQL_ROOT_PASSWORD=$root_pass/" \
+          .env.example > "$ENV_FILE"
+    )
+    ok "Created $ENV_FILE from .env.example with random local secrets"
   else
     ok "$ENV_FILE exists, keeping it"
   fi
 
-  local missing=()
+  local k missing=()
   for k in SQL_ENGINE SQL_HOST SQL_DATABASE SQL_USER SQL_PASSWORD POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD TAG_REDIS EDA_PUBLIC_URL; do
     [[ -n "$(env_get "$k")" ]] || missing+=("$k")
   done
-  (( ${#missing[@]} == 0 )) || die "$ENV_FILE is missing: ${missing[*]}. Delete it to regenerate, or add them."
+  (( ${#missing[@]} == 0 )) || die "$ENV_FILE is missing: ${missing[*]}. See .env.example for the required settings."
 
   if [[ "$(env_get SQL_USER)" != "$(env_get POSTGRES_USER)" || "$(env_get SQL_PASSWORD)" != "$(env_get POSTGRES_PASSWORD)" ]]; then
     warn "SQL_USER/SQL_PASSWORD differ from POSTGRES_USER/POSTGRES_PASSWORD; Django may fail to connect"
@@ -364,7 +418,9 @@ prepare_dirs() {
 # 4. Build
 # ---------------------------------------------------------------------------
 build_images() {
-  export DOCKER_CLIENT_TIMEOUT=300 COMPOSE_HTTP_TIMEOUT=300
+  DOCKER_CLIENT_TIMEOUT="$(env_default DOCKER_CLIENT_TIMEOUT 300)"
+  COMPOSE_HTTP_TIMEOUT="$(env_default COMPOSE_HTTP_TIMEOUT 300)"
+  export DOCKER_CLIENT_TIMEOUT COMPOSE_HTTP_TIMEOUT
   if (( FRESH )); then
     step "Rebuilding containers without cache (compiles ngspice/iverilog/NVC; expect 15-40 min)"
     dc build --no-cache --pull
@@ -381,7 +437,7 @@ clear_caches() {
   step "Clearing frontend and static caches"
   dc down --remove-orphans >/dev/null 2>&1 || true
   # These folders are written by root inside the containers; remove from a container.
-  docker run --rm -v "$ROOT_DIR:/w:z" alpine:3 sh -c '
+  docker run --rm -v "$ROOT_DIR:/w:z" docker.io/library/alpine:3 sh -c '
     rm -rf /w/eda-frontend/node_modules/.cache \
            /w/ArduinoFrontend/node_modules/.cache \
            /w/ArduinoFrontend/.angular \
@@ -420,7 +476,7 @@ migrate_and_seed() {
   step "Applying migrations"
   # Some apps' migrations are generated rather than committed (see
   # esim-cloud-backend/migrations.sh), so mirror that before migrating.
-  local apps=(authAPI workflowAPI publishAPI libAPI saveAPI simulationAPI ltiAPI)
+  local apps=(authAPI workflowAPI publishAPI libAPI saveAPI simulationAPI ltiAPI chatbotAPI)
   manage makemigrations "${apps[@]}" >/dev/null
   manage makemigrations >/dev/null
   manage migrate --noinput
@@ -473,7 +529,7 @@ wait_http() {
 start_stack() {
   step "Starting the full stack on ${BASE_URL}"
   if (( FRESH )); then dc up -d --force-recreate; else dc up -d; fi
-  wait_http "Django API"       "http://localhost:8000/api/docs" "$BACKEND_WAIT_SECS"  django
+  wait_http "Django API"       "http://localhost:${ESIM_DJANGO_PORT}/api/docs" "$BACKEND_WAIT_SECS"  django
   echo "  frontends run 'npm install' on first start; this can take 10+ minutes"
   wait_http "eSim frontend"    "${BASE_URL}/eda/"                "$FRONTEND_WAIT_SECS" eda-frontend
   wait_http "Arduino frontend" "${BASE_URL}/arduino/"            "$FRONTEND_WAIT_SECS" arduino-frontend
@@ -531,7 +587,7 @@ reset_data() {
   fi
   dc down --remove-orphans || true
   # Data dirs are owned by container users; delete them from inside a container.
-  docker run --rm -v "$ROOT_DIR:/w:z" alpine:3 sh -c \
+  docker run --rm -v "$ROOT_DIR:/w:z" docker.io/library/alpine:3 sh -c \
     'rm -rf /w/postgres_data /w/redis_data /w/mysql_data /w/esim-cloud-backend/file_storage'
   ok "Local data removed"
 }
@@ -539,6 +595,8 @@ reset_data() {
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+if [[ "$ACTION" == up || "$ACTION" == reset ]]; then ensure_env; fi
+select_engine
 case "$ACTION" in
   status)
     detect_compose; resolve_port; dc ps
@@ -556,7 +614,6 @@ case "$ACTION" in
     detect_compose; resolve_port; ensure_running; run_tests ;;
   reset|up)
     check_prereqs
-    ensure_env
     if [[ "$ACTION" == "reset" ]]; then reset_data; fi
     prepare_dirs
     clear_caches

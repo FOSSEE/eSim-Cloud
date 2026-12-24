@@ -10,21 +10,20 @@ Follows the exact same pattern as ngspice_helper.py:
 """
 
 import os
-import shutil
 import logging
-import subprocess
 import re
-from pathlib import Path
-from django.conf import settings
-from celery.exceptions import SoftTimeLimitExceeded
+from . import sandbox
+from .hdl_helper import Aborted, Toolchain
 from .verilog_vcd_parser import parse_vcd
 
 logger = logging.getLogger(__name__)
 
+SAFE_NAME = re.compile(r'\w[\w .()+-]{0,99}')
 
-class CannotRunIverilog(Exception):
-    """Raised when iverilog or vvp fails to execute."""
-    pass
+
+def bad_filename(name):
+    """Source names become paths in the scratch directory."""
+    return not isinstance(name, str) or not SAFE_NAME.fullmatch(name)
 
 
 def inject_dumpvars(testbench_content, dumpfile_name='dump.vcd'):
@@ -61,18 +60,20 @@ def inject_dumpvars(testbench_content, dumpfile_name='dump.vcd'):
     return modified
 
 
-def exec_verilog(sources, testbench, task_id, mode='simulate', compiler='iverilog'):
+def exec_verilog(sources, testbench, time_limit, mode='simulate',
+                 compiler='iverilog', abort=None):
     """
     Execute Verilog compilation and simulation.
 
     Args:
         sources: list of dicts [{"filename": "alu.v", "content": "..."}]
         testbench: dict {"filename": "tb_alu.v", "content": "..."}
-        task_id: UUID string for unique directory
+        time_limit: seconds allowed for all steps together
         mode: 'simulate' or 'syntax_check'
 
     Returns:
-        dict with keys: compile_log, sim_output, waveform, success
+        dict with keys: compile_log, sim_output, waveform, success,
+        or None if the run was aborted
     """
     result = {
         'compile_log': '',
@@ -81,174 +82,139 @@ def exec_verilog(sources, testbench, task_id, mode='simulate', compiler='iverilo
         'success': False
     }
 
-    current_dir = os.path.join(settings.MEDIA_ROOT, str(task_id))
-
-    try:
-        # Make unique directory for this simulation
-        Path(current_dir).mkdir(parents=True, exist_ok=True)
-
-        # Write all source files to the temp directory
-        all_files = []
-        for src in sources:
-            filename = src['filename']
-            if compiler == 'vhdl' and filename.endswith('.v'):
-                filename = filename[:-2] + '.vhd'
-            elif compiler == 'vhdl' and filename.endswith('.sv'):
-                filename = filename[:-3] + '.vhd'
-                
-            filepath = os.path.join(current_dir, filename)
-            with open(filepath, 'w') as f:
-                f.write(src['content'])
-            all_files.append(filepath)
-
-        # Write testbench (with auto-injected $dumpvars if missing for Verilog)
-        tb_filename = testbench['filename']
-        if compiler == 'vhdl':
-            tb_content = testbench['content']
-            if tb_filename.endswith('.v'):
-                tb_filename = tb_filename[:-2] + '.vhd'
-            elif tb_filename.endswith('.sv'):
-                tb_filename = tb_filename[:-3] + '.vhd'
-        else:
-            tb_content = inject_dumpvars(testbench['content'])
-            
-        tb_filepath = os.path.join(current_dir, tb_filename)
-        with open(tb_filepath, 'w') as f:
-            f.write(tb_content)
-        all_files.append(tb_filepath)
-
-        # --- Step 1: Compile & Simulate ---
-        if compiler == 'vhdl':
-            compile_log_out = ''
-            tb_entity = tb_filename.split('.')[0]
-            
-            # Dynamically extract the entity name from the testbench VHDL
-            # code. When one file holds both the design and the testbench,
-            # the testbench entity is conventionally declared last.
-            entities = re.findall(r'(?i)entity\s+([a-zA-Z0-9_]+)\s+is',
-                                  tb_content)
-            if entities:
-                tb_entity = entities[-1]
-            
-            if mode == 'syntax_check':
-                for filepath in all_files:
-                    proc = subprocess.Popen(['nvc', '-a', filepath], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=current_dir)
-                    stdout, stderr = proc.communicate(timeout=30)
-                    compile_log_out += stdout.decode('utf-8', errors='replace') + stderr.decode('utf-8', errors='replace')
-                    if proc.returncode != 0:
-                        result['compile_log'] = compile_log_out + '\n[ERROR] Syntax check failed for ' + filepath
-                        return result
-                result['success'] = True
-                result['compile_log'] = '[OK] VHDL Syntax check passed.\n' + compile_log_out
-                return result
-
-            # Full simulation: analyze + elaborate + run in ONE nvc
-            # invocation. Separate -a / -e / -r processes fail with
-            # "missing body for WORK.<ENTITY>" on the NVC 1.11 build used
-            # in the container; the combined form is also what upstream
-            # documents.
-            logger.info('Running NVC simulation (top: %s)', tb_entity)
-            cmd = (['nvc', '-a'] + all_files +
-                   ['-e', tb_entity,
-                    '-r', tb_entity, '--wave=dump.vcd', '--format=vcd'])
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=current_dir)
-            stdout, stderr = proc.communicate(timeout=30)
-            out = (stdout.decode('utf-8', errors='replace') +
-                   stderr.decode('utf-8', errors='replace'))
-            if proc.returncode != 0 and not [
-                    f for f in os.listdir(current_dir)
-                    if f.endswith('.vcd') and
-                    os.path.getsize(os.path.join(current_dir, f)) > 0]:
-                result['compile_log'] = out + \
-                    '\n[ERROR] NVC simulation failed for ' + tb_entity
-                return result
-            result['compile_log'] = '[OK] VHDL Compilation successful.'
-            result['sim_output'] = out
-            logger.info('nvc simulation completed with code %d', proc.returncode)
-
-        else:
-            # --- Icarus Verilog Logic ---
-            output_vvp = os.path.join(current_dir, 'sim.vvp')
-            if compiler == 'systemverilog':
-                compile_cmd = ['iverilog', '-g2012']
-            else:
-                compile_cmd = ['iverilog']
-
-            if mode == 'syntax_check':
-                compile_cmd += ['-t', 'null'] + all_files
-            else:
-                compile_cmd += ['-o', output_vvp] + all_files
-
-            logger.info('Running iverilog compile: %s', ' '.join(compile_cmd))
-            proc = subprocess.Popen(compile_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=current_dir)
-            stdout, stderr = proc.communicate(timeout=30)
-
-            compile_stdout = stdout.decode('utf-8', errors='replace')
-            compile_stderr = stderr.decode('utf-8', errors='replace')
-            result['compile_log'] = compile_stdout + compile_stderr
-
-            if proc.returncode != 0:
-                logger.error('iverilog compilation failed: %s', compile_stderr)
-                result['compile_log'] = '[ERROR] Compilation failed with exit code ' + str(proc.returncode) + '\n' + result['compile_log']
-                return result
-
-            if mode == 'syntax_check':
-                result['success'] = True
-                result['compile_log'] = '[OK] Syntax check passed. No errors found.\n' + result['compile_log']
-                return result
-
-            if not os.path.isfile(output_vvp):
-                result['compile_log'] += '\n[ERROR] Compiled output not found.'
-                return result
-
-            logger.info('Running vvp simulation')
-            proc = subprocess.Popen(['vvp', output_vvp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=current_dir)
-            stdout, stderr = proc.communicate(timeout=30)
-
-            sim_stdout = stdout.decode('utf-8', errors='replace')
-            sim_stderr = stderr.decode('utf-8', errors='replace')
-            result['sim_output'] = sim_stdout + sim_stderr
-            result['compile_log'] = '[OK] Compilation successful.\n' + result['compile_log']
-            logger.info('vvp simulation completed with code %d', proc.returncode)
-
-        # --- Step 3: Parse VCD ---
-        vcd_files = [f for f in os.listdir(current_dir) if f.endswith('.vcd')]
-        if vcd_files:
-            vcd_path = os.path.join(current_dir, vcd_files[0])
-            result['waveform'] = parse_vcd(vcd_path)
-
-            # Also read raw VCD for download
-            try:
-                with open(vcd_path, 'r') as f:
-                    result['vcd_raw'] = f.read()
-            except Exception:
-                result['vcd_raw'] = ''
-        else:
-            # No VCD file — simulation ran but no waveform output
-            result['waveform'] = {
-                "data": [], "graph": "false",
-                "error": "No VCD file generated. Ensure your testbench "
-                         "contains $dumpfile and $dumpvars."
-            }
-
-        result['success'] = True
+    if any(bad_filename(f['filename']) for f in sources + [testbench]):
+        result['compile_log'] = (
+            '[ERROR] File names may only contain letters, digits, '
+            'spaces and . _ + - ( )')
         return result
 
-    except subprocess.TimeoutExpired:
-        result['compile_log'] += '\n[ERROR] Process timed out (30s limit).'
-        return result
-    except SoftTimeLimitExceeded:
-        result['compile_log'] += '\n[ERROR] Celery time limit exceeded.'
-        return result
-    except Exception as e:
-        logger.exception('Verilog simulation error:')
-        result['compile_log'] += '\n[ERROR] ' + str(e)
-        return result
-    finally:
-        # Clean up temp directory
+    with sandbox.workspace() as current_dir:
+        tools = Toolchain(current_dir, time_limit, abort)
         try:
-            if os.path.isdir(current_dir):
-                shutil.rmtree(current_dir)
-                logger.info('Cleaned up temp dir: %s', current_dir)
-        except Exception as e:
-            logger.warning('Cleanup failed: %s', e)
+            return _simulate(sources, testbench, mode, compiler, tools,
+                             current_dir, result)
+        except Aborted:
+            return None
+
+
+def _vcd_files(workdir):
+    paths = (os.path.join(workdir, name) for name in os.listdir(workdir)
+             if name.endswith('.vcd'))
+    return [path for path in paths
+            if not os.path.islink(path) and os.path.getsize(path) > 0]
+
+
+def _vhdl_name(filename):
+    root, ext = os.path.splitext(filename)
+    return root + '.vhd' if ext in ('.v', '.sv') else filename
+
+
+def _simulate(sources, testbench, mode, compiler, tools, workdir, result):
+    vhdl = compiler == 'vhdl'
+    files = []
+    for source in sources + [testbench]:
+        name, content = source['filename'], source['content']
+        if vhdl:
+            name = _vhdl_name(name)
+        elif source is testbench:
+            content = inject_dumpvars(content)
+        path = sandbox.write_input(workdir, name, content)
+        if path not in files:
+            files.append(path)
+
+    if vhdl:
+        done = _run_vhdl(files, testbench, mode, tools, workdir, result)
+    else:
+        done = _run_verilog(files, compiler, mode, tools, workdir, result)
+    if done:
+        return result
+
+    vcd_files = _vcd_files(workdir)
+    if vcd_files:
+        result['waveform'] = parse_vcd(vcd_files[0])
+        # Also return the raw VCD for download
+        with open(vcd_files[0], 'r', errors='replace') as f:
+            result['vcd_raw'] = f.read()
+    else:
+        # No VCD file: simulation ran but no waveform output
+        result['waveform'] = {
+            "data": [], "graph": "false",
+            "error": "No VCD file generated. Ensure your testbench "
+                     "contains $dumpfile and $dumpvars."
+        }
+    result['success'] = True
+    return result
+
+
+def _run_vhdl(files, testbench, mode, tools, workdir, result):
+    """Returns True when result is already final."""
+    if mode == 'syntax_check':
+        log = ''
+        for path in files:
+            ok, out = tools.run(['nvc', '-a', path])
+            log += out
+            if not ok:
+                result['compile_log'] = (
+                    log + '\n[ERROR] Syntax check failed for ' +
+                    os.path.basename(path))
+                return True
+        result['success'] = True
+        result['compile_log'] = '[OK] VHDL Syntax check passed.\n' + log
+        return True
+
+    # Dynamically extract the entity name from the testbench VHDL code.
+    # When one file holds both the design and the testbench, the testbench
+    # entity is conventionally declared last.
+    entities = re.findall(r'(?i)entity\s+([a-zA-Z0-9_]+)\s+is',
+                          testbench['content'])
+    top = entities[-1] if entities else testbench['filename'].split('.')[0]
+
+    # Full simulation: analyze + elaborate + run in ONE nvc invocation.
+    # Separate -a / -e / -r processes fail with "missing body for
+    # WORK.<ENTITY>" on the NVC 1.11 build used in the container; the
+    # combined form is also what upstream documents.
+    ok, out = tools.run(['nvc', '-a'] + files + [
+        '-e', top, '-r', top, '--wave=dump.vcd', '--format=vcd'])
+    if tools.timed_out or (not ok and not _vcd_files(workdir)):
+        result['compile_log'] = out + \
+            '\n[ERROR] NVC simulation failed for ' + top
+        return True
+    result['compile_log'] = '[OK] VHDL Compilation successful.'
+    result['sim_output'] = out
+    return False
+
+
+def _run_verilog(files, compiler, mode, tools, workdir, result):
+    """Returns True when result is already final."""
+    vvp_file = os.path.join(workdir, 'sim.vvp')
+    command = ['iverilog']
+    if compiler == 'systemverilog':
+        command.append('-g2012')
+    if mode == 'syntax_check':
+        command += ['-t', 'null'] + files
+    else:
+        command += ['-o', vvp_file] + files
+
+    ok, log = tools.run(command)
+    if not ok:
+        result['compile_log'] = '[ERROR] Compilation failed.\n' + log
+        return True
+    if mode == 'syntax_check':
+        result['success'] = True
+        result['compile_log'] = \
+            '[OK] Syntax check passed. No errors found.\n' + log
+        return True
+
+    result['compile_log'] = '[OK] Compilation successful.\n' + log
+    # -n: non-interactive, so $stop ends the run instead of waiting for input
+    ok, result['sim_output'] = tools.run(['vvp', '-n', vvp_file])
+    if tools.timed_out:
+        result['compile_log'] += \
+            '\n[ERROR] Process timed out (%gs limit).' % \
+            tools.deadline.seconds
+        return True
+    if not ok and 'stopped, the output' in result['sim_output']:
+        result['compile_log'] += '\n[ERROR] ' + \
+            result['sim_output'].strip().splitlines()[-1]
+        return True
+    return False

@@ -1,4 +1,5 @@
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -26,6 +27,15 @@ class SignupActivationTests(TestCase):
         self.assertTrue(
             PendingUser.objects.filter(email='alice@example.com').exists())
         self.assertFalse(User.objects.filter(username='alice').exists())
+
+    def test_signup_response_does_not_contain_the_otp(self):
+        for user in ('', 'youremail@gmail.com'):
+            with self.settings(EMAIL_HOST_USER=user,
+                               EMAIL_HOST_PASSWORD='yourpassword'):
+                response = self._signup()
+            token = PendingUser.objects.get(email='alice@example.com').token
+            self.assertNotIn(token, response.content.decode())
+            self.assertIn(token, mail.outbox[-1].body)
 
     def test_wrong_otp_is_rejected(self):
         self._signup()

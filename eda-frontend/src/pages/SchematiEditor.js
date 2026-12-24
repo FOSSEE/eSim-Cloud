@@ -72,7 +72,9 @@ export default function SchematiEditor (props) {
   }
 
   useEffect(() => {
-    const query = new URLSearchParams(window.location.search)
+    // The router keeps the query behind the #, where window.location.search
+    // does not see it
+    const query = new URLSearchParams(props.location.search)
     const hasId = query.has('id')
     const hasVersion = query.has('version')
     const hasBranch = query.has('branch')
@@ -81,6 +83,7 @@ export default function SchematiEditor (props) {
       setClearCanvasFirst(false)
       setWizardOpen(true)
     }
+    // eslint-disable-next-line
   }, [])
 
   useEffect(() => {

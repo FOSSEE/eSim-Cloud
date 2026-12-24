@@ -1,6 +1,8 @@
 /* eslint-disable react/prop-types */
 import React, { Component } from 'react'
 import Chart from 'chart.js'
+import { hasLinearAxis } from './graphAxis'
+import { prefixFor, withPrefix } from './units'
 
 import 'chartjs-plugin-colorschemes'
 // Chart Style Options
@@ -106,13 +108,22 @@ class Graph extends Component {
     }
   }
 
+  // Stacked signals each have their own axis, so each gets a fitting prefix.
+  // Otherwise they share one axis and the prefix chosen for it.
+  prefixes = () => this.props.y.map(
+    values => this.props.stacked ? prefixFor(values) : this.props.yscale)
+
   buildChart = () => {
     const myChartRef = this.chartRef.current.getContext('2d')
     const { x, y, labels, xscale, yscale, precision } = this.props
     if (this.lineGraph) this.lineGraph.destroy()
 
+    const linear = hasLinearAxis(labels[0], x)
+    const scaledX = x.map(value => value / scales[xscale].value)
+
     const datasetMinMax = []
     const scaleFactor = scales[yscale].value
+    const prefixes = this.prefixes()
 
     for (let i = 0; i < y.length; i++) {
       const scaledY = y[i].map(val => val / scaleFactor)
@@ -147,7 +158,10 @@ class Graph extends Component {
 
         arr.push({
           label: labels[i + 1],
-          data: dataPoints,
+          data: linear
+            ? dataPoints.map((value, k) => ({ x: scaledX[k], y: value }))
+            : dataPoints,
+          lineTension: linear ? 0 : undefined,
           fill: false,
           borderColor: color,
           backgroundColor: color,
@@ -189,7 +203,7 @@ class Graph extends Component {
     this.lineGraph = new Chart(myChartRef, {
       type: 'line',
       data: {
-        labels: x.map(e => (e / scales[xscale].value).toFixed(precision)),
+        labels: scaledX.map(value => value.toFixed(precision)),
         datasets: dataset()
       },
 
@@ -224,6 +238,7 @@ class Graph extends Component {
         scales: {
           xAxes: [
             {
+              type: linear ? 'linear' : 'category',
               display: true,
               gridLines: {
                 color: '#e0e0e0'
@@ -234,8 +249,13 @@ class Graph extends Component {
               },
 
               ticks: {
-                maxTicksLimit: scales[xscale].ticks,
-                display: !this.props.hideXAxis
+                maxTicksLimit: linear ? 9 : scales[xscale].ticks,
+                display: !this.props.hideXAxis,
+                ...(linear && {
+                  min: Math.min(scaledX[0], scaledX[scaledX.length - 1]),
+                  max: Math.max(scaledX[0], scaledX[scaledX.length - 1]),
+                  callback: value => Number(value).toFixed(precision)
+                })
               }
             }
           ],
@@ -263,7 +283,7 @@ class Graph extends Component {
                     if (rel >= -0.01 && rel <= 1.01) {
                       const { min, max } = datasetMinMax[i]
                       const actVal = min + rel * (max - min)
-                      const formatted = actVal.toFixed(precision)
+                      const formatted = withPrefix(actVal * scaleFactor, prefixes[i], precision)
                       if (Math.abs(rel - 1) < 0.01) {
                         return `${formatted} (${labels[i + 1]})`
                       }
@@ -275,7 +295,10 @@ class Graph extends Component {
               } : {
                 fontSize: 15,
                 padding: 25,
-                fontColor: 'rgba(0,0,0,0)'
+                fontColor: 'rgba(0,0,0,0)',
+                ...(yscale !== 'si' && {
+                  callback: value => `${Number(value.toPrecision(6))} ${yscale}`
+                })
               },
               afterBuildTicks: this.props.stacked ? (scaleInstance) => {
                 const customTicks = []
@@ -510,8 +533,7 @@ class Graph extends Component {
                     ctx.fill()
 
                     const val = signalYData[peakIdx]
-                    const scaledMax = val / scaleFactor
-                    const txt = `Max: ${scaledMax.toFixed(precision)}`
+                    const txt = `Max: ${withPrefix(val, prefixes[yIdx], precision)}`
                     ctx.fillStyle = '#2e7d32'
                     ctx.font = 'bold 9px sans-serif'
                     ctx.fillText(txt, pt.x + 6, pt.y - 2)
@@ -528,8 +550,7 @@ class Graph extends Component {
                     ctx.fill()
 
                     const val = signalYData[troughIdx]
-                    const scaledMin = val / scaleFactor
-                    const txt = `Min: ${scaledMin.toFixed(precision)}`
+                    const txt = `Min: ${withPrefix(val, prefixes[yIdx], precision)}`
                     ctx.fillStyle = '#9c27b0'
                     ctx.font = 'bold 9px sans-serif'
                     ctx.fillText(txt, pt.x + 6, pt.y + 8)
@@ -546,7 +567,7 @@ class Graph extends Component {
   };
 
   render () {
-    const { x, y, labels, xscale, yscale, precision, stacked } = this.props
+    const { x, y, labels, xscale, precision, stacked } = this.props
     if (!x || !y || y.length === 0) {
       return null
     }
@@ -571,17 +592,22 @@ class Graph extends Component {
       return `${val.toFixed(precision)} ${xscale === 'si' ? '' : xscale}${unit}`
     }
 
-    const formatYValue = (sigName, sigIdx, idx) => {
-      if (idx === null || idx === undefined || idx < 0 || idx >= y[sigIdx].length) return ''
-      const val = y[sigIdx][idx]
+    const prefixes = this.prefixes()
+    const withUnit = (sigName, sigIdx, val) => {
       let unit = ''
-      if (sigName.toLowerCase().includes('#branch') || sigName.toLowerCase().startsWith('i(')) {
+      if (sigName.startsWith('phase(')) {
+        unit = '°'
+      } else if (sigName.toLowerCase().includes('#branch') || sigName.toLowerCase().startsWith('i(')) {
         unit = 'A'
       } else if (sigName.toLowerCase().startsWith('v(') || sigName.toLowerCase().includes('voltage')) {
         unit = 'V'
       }
-      const scaledVal = val / scales[yscale].value
-      return `${scaledVal.toFixed(precision)} ${yscale === 'si' ? '' : yscale}${unit}`
+      const text = withPrefix(val, prefixes[sigIdx], precision)
+      return prefixes[sigIdx] === 'si' ? `${text} ${unit}` : text + unit
+    }
+    const formatYValue = (sigName, sigIdx, idx) => {
+      if (idx === null || idx === undefined || idx < 0 || idx >= y[sigIdx].length) return ''
+      return withUnit(sigName, sigIdx, y[sigIdx][idx])
     }
 
     return (
@@ -727,7 +753,7 @@ class Graph extends Component {
                   const diff = maxVal - minVal
                   const formattedMax = formatYValue(sig.name, sig.index, maxIdx)
                   const formattedMin = formatYValue(sig.name, sig.index, minIdx)
-                  const formattedDiff = (diff / scales[yscale].value).toFixed(precision) + ' ' + (yscale === 'si' ? '' : yscale) + (sig.name.toLowerCase().includes('#branch') || sig.name.toLowerCase().startsWith('i(') ? 'A' : 'V')
+                  const formattedDiff = withUnit(sig.name, sig.index, diff)
 
                   return (
                     <tr key={sig.name} style={{ borderBottom: '1px solid #eaecef' }}>

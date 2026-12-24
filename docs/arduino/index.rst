@@ -47,7 +47,7 @@ Configuring Production Environment
 
 * Install Docker and docker-compose for server OS
 * ``git clone git@github.com:frg-fossee/eSim-Cloud.git && cd eSim-Cloud``
-* ``cp .env .env.prod`` **(PLEASE CHANGE DEFAULT CREDENTIALS IN THE .env.prod FILE)**
+* ``cp -n .env.example .env.prod`` and set private credentials and ``DJANGO_DEBUG=False`` before starting.
 * ``docker-compose -f docker-compose.prod.yml --env-file .env.prod up --scale django=2 --scale celery=3 -d``
 
 Configuring Development Environment
@@ -57,6 +57,7 @@ Setting up docker containers
 ----------------------------
 
 * Install docker-ce and docker-compose for your OS
+* Create local settings with ``cp -n .env.example .env``.
 * To Build/ReBuild necessary containers using
 
   ``docker-compose -f docker-compose.dev.yml build``

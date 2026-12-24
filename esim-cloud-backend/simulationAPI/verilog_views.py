@@ -6,10 +6,13 @@ from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from celery.result import AsyncResult
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
-from simulationAPI.verilog_tasks import verilog_simulate_task
+from django.conf import settings
+from simulationAPI.helpers.iverilog_helper import bad_filename
+from simulationAPI.models import SimulationJob
+from simulationAPI.views import job_status, queue_job
+import json
 import uuid
 import logging
 
@@ -105,7 +108,8 @@ class VerilogUploader(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        if not testbench.get('filename') or not testbench.get('content'):
+        if not isinstance(testbench, dict) or \
+                not testbench.get('filename') or not testbench.get('content'):
             return Response(
                 {'error': 'Testbench must have a filename and content.'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -113,37 +117,43 @@ class VerilogUploader(APIView):
 
         # Validate source files
         for src in sources:
-            if not src.get('filename') or not src.get('content'):
+            if not isinstance(src, dict) or not src.get('filename') or not src.get('content'):
                 return Response(
                     {'error': 'Each source file must have a filename and content.'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
+        if any(bad_filename(f['filename']) for f in sources + [testbench]):
+            return Response(
+                {'error': 'File names may only contain letters, digits, '
+                          'spaces and . _ + - ( )'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         # Validate mode
         if mode not in ('simulate', 'syntax_check'):
             mode = 'simulate'
 
-        # Generate a unique task ID
-        task_id = str(uuid.uuid4())
-
-        # Dispatch Celery task
-        celery_task = verilog_simulate_task.apply_async(
-            kwargs={
-                'task_id': task_id,
-                'sources': sources,
-                'testbench': testbench,
-                'mode': mode,
-                'compiler': compiler
-            },
-            task_id=task_id
-        )
-
-        response_data = {
-            'state': celery_task.state,
-            'task_id': task_id,
-            'mode': mode
+        payload = {
+            'sources': sources,
+            'testbench': testbench,
+            'mode': mode,
+            'compiler': compiler
         }
-        return Response(response_data, status=status.HTTP_200_OK)
+        text = json.dumps(payload)
+        if len(text) > settings.SIMULATION_MAX_SOURCE_BYTES or \
+                '\\u0000' in text:
+            return Response(
+                {'error': 'The source files are too large or not text.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        job = queue_job(request, SimulationJob.VERILOG, payload)
+        return Response({
+            'state': 'PENDING',
+            'task_id': str(job.task_id),
+            'mode': mode
+        }, status=status.HTTP_200_OK)
 
 
 class VerilogResult(APIView):
@@ -181,13 +191,4 @@ class VerilogResult(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        celery_result = AsyncResult(str(task_uuid))
-        info = celery_result.info
-        if isinstance(info, Exception):
-            info = str(info)
-            
-        response_data = {
-            'state': celery_result.state,
-            'details': info
-        }
-        return Response(response_data, status=status.HTTP_200_OK)
+        return job_status(task_uuid)

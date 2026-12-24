@@ -188,7 +188,9 @@ export default function ChatPanel () {
         ...prev,
         {
           role: 'assistant',
-          text: 'Sorry, the AI assistant is currently unavailable. Please try again.'
+          text: [401, 429].includes(err.response?.status) && err.response.data?.detail
+            ? err.response.data.detail
+            : 'Sorry, the AI assistant is currently unavailable. Please try again.'
         }
       ])
     } finally {

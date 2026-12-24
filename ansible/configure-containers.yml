@@ -22,8 +22,14 @@
           dest: /home/{{ansible_user_id}}/eSim-Cloud
           version: develop
 
-      # - name: Run First Run Script
-      #   shell: cd /home/{{ansible_user_id}}/eSim-Cloud && ./first_run.dev.sh
+      - name: Initialize missing development settings
+        copy:
+          remote_src: true
+          src: /home/{{ansible_user_id}}/eSim-Cloud/.env.example
+          dest: /home/{{ansible_user_id}}/eSim-Cloud/.env
+          force: false
+          mode: '0600'
+
       - name: Stop Existing Containers
         docker_compose:
           project_src: /home/{{ansible_user_id}}/eSim-Cloud

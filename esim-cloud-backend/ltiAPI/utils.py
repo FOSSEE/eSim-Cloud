@@ -1,34 +1,12 @@
 from xml.etree import ElementTree
 from xml.etree.ElementTree import SubElement, Element
-from .models import ArduinLTIConsumer, lticonsumer
 from django.urls import reverse
-from datetime import time
+from time import time
 
 
-def consumers():
-    """
-    Gets consumer's map from config
-    :return: consumers map
-    """
-    consumers = dict()
-    consumers_queryset = lticonsumer.objects.all()
-    for i in consumers_queryset:
-        consumers[i.consumer_key] = {}
-        consumers[i.consumer_key]['secret'] = i.secret_key
-    return consumers
-
-
-def ArduinoConsumers():
-    """
-    Gets Arduino consumer's map from config
-    :return: consumers map
-    """
-    consumers = dict()
-    consumers_queryset = ArduinLTIConsumer.objects.all()
-    for i in consumers_queryset:
-        consumers[i.consumer_key] = {}
-        consumers[i.consumer_key]['secret'] = i.secret_key
-    return consumers
+def consumer_credentials(consumer):
+    # Consumer keys can be reused across assignments.
+    return {consumer.consumer_key: {'secret': consumer.secret_key}}
 
 
 def message_identifier():

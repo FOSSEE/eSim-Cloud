@@ -21,7 +21,7 @@
 
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 48px); /* Full viewport minus navbar */
+  height: calc(100vh - 61px); /* Full viewport minus navbar and its border */
   overflow: hidden;
   background: var(--bg-main);
   color: var(--text-main);

@@ -37,7 +37,8 @@ class Base64ImageField(serializers.ImageField):
 
 class StateSaveSerializer(serializers.ModelSerializer):
     base64_image = Base64ImageField(max_length=None, use_url=True)
-    esim_libraries = LibrarySerializer(many=True, required=False)
+    # Save requests carry library IDs separately, never nested library writes.
+    esim_libraries = LibrarySerializer(many=True, read_only=True)
     project_version = serializers.CharField(read_only=True,
                                             source='project.active_version')
     project_branch = serializers.CharField(read_only=True,
@@ -48,6 +49,7 @@ class StateSaveSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = StateSave
+        read_only_fields = ('owner', 'project_id')
 
         fields = ('save_time', 'save_id', 'data_dump', 'name', 'description',
                   'owner', 'shared', 'base64_image', 'create_time', 'version',

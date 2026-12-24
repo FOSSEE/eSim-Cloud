@@ -1,79 +1,88 @@
-from celery import shared_task, current_task
-from celery import states
-from simulationAPI.helpers import ngspice_helper
-from simulationAPI.helpers import hdl_helper
-from celery.exceptions import Ignore
-import traceback
-from simulationAPI.models import spiceFile
-from celery.exceptions import SoftTimeLimitExceeded
+import logging
+import math
+import time
 
-"""
-Tasks cleanup after 3 secs and the process is stopped after 5 seconds.
-"""
+from celery import shared_task
+from django.db import DataError
+from django.db.models import F
+
+from . import jobs
+from .helpers.hdl_helper import ExecHDL
+from .helpers.iverilog_helper import exec_verilog
+from .helpers.ngspice_helper import ExecNetlist
+from .models import SimulationJob, runtimeStat
+
+logger = logging.getLogger(__name__)
 
 
-# @shared_task(soft_time_limit=3, time_limit=5)
-@shared_task
-def process_task(task_id):
-    try:
+def _simulate(job, abort):
+    data = job.payload
+    if job.kind == SimulationJob.SPICE:
+        return ExecNetlist(data['source'], job.time_limit, abort)
+    if job.kind == SimulationJob.HDL:
+        return ExecHDL(data['source'], data['simulator'], job.time_limit,
+                       data.get('stop_time'), abort)
+    return exec_verilog(data['sources'], data['testbench'], job.time_limit,
+                        data['mode'], data['compiler'], abort)
+
+
+def _record_runtime(seconds):
+    seconds = math.ceil(seconds)
+    runtimeStat.objects.get_or_create(exec_time=seconds)
+    runtimeStat.objects.filter(exec_time=seconds).update(qty=F('qty') + 1)
+
+
+@shared_task(ignore_result=True)
+def run_next_job():
+    """
+    Run whichever job is next in line.
+
+    The message carries no job id: the queue order lives in the database.
+    """
+    job = jobs.claim_next()
+    if job is None:
+        return
+    logger.info('Job %s (%s) attempt %d started',
+                job.task_id, job.kind, job.attempt)
+    started = time.monotonic()
+    state = SimulationJob.SUCCEEDED
+    with jobs.Heartbeat(job) as heartbeat:
         try:
-
-            file_obj = list(spiceFile.objects.filter(task_id=task_id))[0]
-            file_path = file_obj.file.path
-            file_id = file_obj.file_id
-
-            print("Processing ", file_path, file_id)
-
-            current_task.update_state(
-                state='PROGRESS',
-                meta={'current_process': 'Started Processing File'})
-
-            output = ngspice_helper.ExecNetlist(file_path, file_id)
-            current_task.update_state(
-                state='PROGRESS',
-                meta={'current_process': 'Processed Netlist, Loading Output'})
-            return output
-
-        except Exception as e:
-            current_task.update_state(state=states.FAILURE, meta={
-                'exc_type': type(e).__name__,
-                'exc_message': traceback.format_exc().split('\n')})
-            print('Exception Occured: ', type(e).__name__)
-            raise Ignore()
-    except SoftTimeLimitExceeded:
-        output = {'fail': "time limit exceeded"}
-        return output
-
-
-@shared_task
-def process_hdl_task(task_id, simulator, stop_time=None):
-    """Compile & simulate an HDL source (Icarus Verilog / GHDL),
-    returning parsed VCD waveform data."""
-    try:
+            result = _simulate(job, heartbeat.lost)
+        except Exception:
+            logger.exception('Job %s failed', job.task_id)
+            state = SimulationJob.FAILED
+            result = jobs.failure_result(
+                job.kind, 'The server could not run this simulation.')
+        if result is None:
+            logger.warning('Job %s attempt %d lost its lease',
+                           job.task_id, job.attempt)
+            return
+        # Still inside the heartbeat, so storing a large result cannot
+        # outlive the lease.
         try:
-            file_obj = list(spiceFile.objects.filter(task_id=task_id))[0]
-            file_path = file_obj.file.path
-            file_id = file_obj.file_id
+            stored = jobs.finish(job, result, state)
+        except (DataError, ValueError):
+            # Something the database cannot hold. Retrying would not help.
+            logger.exception('Job %s has an unusable result', job.task_id)
+            state = SimulationJob.FAILED
+            stored = jobs.finish(job, jobs.failure_result(
+                job.kind, 'The simulation result could not be stored.'),
+                state)
+    if stored:
+        runtime = time.monotonic() - started
+        _record_runtime(runtime)
+        # A circuit that ngspice rejects is a finished job, not a server fault
+        rejected = isinstance(result, dict) and 'fail' in result
+        logger.info('Job %s %s in %.2fs%s', job.task_id, state, runtime,
+                    ' (simulation error)' if rejected else '')
 
-            print("Processing HDL", file_path, file_id, simulator)
 
-            current_task.update_state(
-                state='PROGRESS',
-                meta={'current_process': 'Compiling HDL Source'})
+@shared_task(ignore_result=True)
+def recover_jobs():
+    jobs.recover()
 
-            output = hdl_helper.ExecHDL(
-                file_path, file_id, simulator, stop_time)
-            current_task.update_state(
-                state='PROGRESS',
-                meta={'current_process': 'Simulation Done, Loading Output'})
-            return output
 
-        except Exception as e:
-            current_task.update_state(state=states.FAILURE, meta={
-                'exc_type': type(e).__name__,
-                'exc_message': traceback.format_exc().split('\n')})
-            print('Exception Occured: ', type(e).__name__)
-            raise Ignore()
-    except SoftTimeLimitExceeded:
-        output = {'fail': "time limit exceeded"}
-        return output
+@shared_task(ignore_result=True)
+def delete_old_jobs():
+    jobs.delete_old()

@@ -18,6 +18,7 @@ jobs:
 
     - name: Build the docker-compose stack
       run: |
+        cp .env.example .env
         docker-compose -f docker-compose.dev.yml --env-file .env pull --ignore-pull-failures
         docker-compose -f docker-compose.dev.yml --env-file .env build
 

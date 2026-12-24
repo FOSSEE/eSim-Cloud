@@ -24,6 +24,8 @@ import api from '../../utils/Api'
 import queryString from 'query-string'
 
 import Graph from './Graph'
+import PhaseGraph from './PhaseGraph'
+import { prefixFor, withPrefix } from './units'
 import { buildSignalLookup, evaluateExpressionSeries, compileExpression, ExpressionError } from '../../utils/expressionEvaluator'
 import { GetProbeNodes } from '../SchematicEditor/Helper/ToolbarTools'
 
@@ -312,6 +314,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
 
     const labels = [raw.labels[0]]
     const yPoints = []
+    const phases = []
     const probeColors = {}
     let nextIndex = 1
 
@@ -319,13 +322,14 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
       if (raw.labels[i] === raw.labels[0]) continue // skip duplicate x-axis entry
       labels.push(raw.labels[i])
       yPoints.push(raw.y_points[i - 1])
+      phases.push(raw.phases ? raw.phases[i - 1] : null)
       if (raw.probeColors && raw.probeColors[i]) {
         probeColors[nextIndex] = raw.probeColors[i]
       }
       nextIndex++
     }
 
-    return { ...raw, labels, y_points: yPoints, probeColors }
+    return { ...raw, labels, y_points: yPoints, phases, probeColors }
   }, [filteredGraph, result.graph])
 
   useEffect(() => {
@@ -347,6 +351,8 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
             // Build new label and y_point arrays directly
             const filteredLabels = [labels[0]] // always keep x-axis (index 0 = time/freq label)
             const filteredYPoints = []
+            const filteredPhases = []
+            const phaseOf = i => result.graph.phases ? result.graph.phases[i - 1] : null
             let nextIndex = 1
 
             voltageProbes.forEach(p => {
@@ -360,6 +366,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                 if (normalizedLbl.includes(normalizedNode)) {
                   filteredLabels.push(p.probeLabel || lbl)
                   filteredYPoints.push(result.graph.y_points[i - 1])
+                  filteredPhases.push(phaseOf(i))
                   probeColors[nextIndex] = p.color
                   nextIndex++
                   found = true
@@ -369,6 +376,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                 // If backend didn't return this node (like node 0 / GND), assume it is 0
                 filteredLabels.push(p.probeLabel || `v(${p.nodeLabel})`)
                 filteredYPoints.push(new Array(result.graph.x_points.length).fill(0))
+                filteredPhases.push(null)
                 probeColors[nextIndex] = p.color || '#00e676'
                 nextIndex++
               }
@@ -384,6 +392,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                 if (normalizedLbl.includes(normalizedBranch) && normalizedLbl.includes('#branch')) {
                   filteredLabels.push(p.probeLabel || lbl)
                   filteredYPoints.push(result.graph.y_points[i - 1])
+                  filteredPhases.push(phaseOf(i))
                   probeColors[nextIndex] = p.color
                   nextIndex++
                   found = true
@@ -392,6 +401,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
               if (!found) {
                 filteredLabels.push(p.probeLabel || `i(${p.branch})`)
                 filteredYPoints.push(new Array(result.graph.x_points.length).fill(0))
+                filteredPhases.push(null)
                 probeColors[nextIndex] = p.color || '#ff9100'
                 nextIndex++
               }
@@ -402,6 +412,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                 labels: filteredLabels,
                 x_points: result.graph.x_points,
                 y_points: filteredYPoints,
+                phases: filteredPhases,
                 probeColors
               })
             } else {
@@ -517,6 +528,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
 
     const labels = [graphData.labels[0]]
     const yPoints = []
+    const phases = []
     const probeColors = {}
     let nextIndex = 1
 
@@ -525,6 +537,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
       if (visibleSignals[name] !== false) {
         labels.push(name)
         yPoints.push(graphData.y_points[i - 1])
+        phases.push(graphData.phases[i - 1])
         const color = graphData.probeColors && graphData.probeColors[i]
           ? graphData.probeColors[i]
           : defaultColors[(i - 1) % defaultColors.length]
@@ -547,6 +560,7 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
       labels,
       x_points: graphData.x_points,
       y_points: yPoints,
+      phases,
       probeColors
     }
   }
@@ -572,14 +586,22 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
     setStateFunc(arr)
   }
 
+  // Columns of the comparison table. ngspice may repeat the x axis as a signal.
+  const graphColumns = (graph) => {
+    const columns = [{ label: graph.labels[0], values: graph.x_points }]
+    graph.y_points.forEach((values, i) => {
+      const label = graph.labels[i + 1]
+      if (label !== graph.labels[0]) columns.push({ label, values })
+    })
+    return columns.map(column => ({ ...column, prefix: prefixFor(column.values) }))
+  }
+
   const setScales = (g, val, idx, scale = null, setScaleFunc = null, data = null) => {
-    let countX, countY
+    let countX
     if (g === 1) {
       countX = decimalCount(Math.min(...data.x_points), Math.max(...data.x_points))
-      countY = decimalCount(Math.min(...data.y_points[0]), Math.max(...data.y_points[0]))
     } else {
       countX = decimalCountNonGraph(val)
-      countY = countX // not required. used only countX for nongraphical output
     }
     if (countX[0] === 'decimal') {
       if (countX[1] > 0 && countX[1] <= 4) {
@@ -682,26 +704,9 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
         }
       }
     }
-    if (countY[0] === 'decimal') {
-      if (countY[1] > 0 && countY[1] <= 4) {
-        setYScale('m')
-      } else if (countY[1] > 4 && countY[1] <= 7) {
-        setYScale('u')
-      } else if (countY[1] > 7 && countY[1] <= 10) {
-        setYScale('n')
-      } else if (countY[1] > 10 && countY[1] <= 12) {
-        setYScale('p')
-      }
-    } else {
-      if (countY[1] > 0 && countY[1] <= 4) {
-        setYScale('si')
-      } else if (countY[1] > 4 && countY[1] <= 7) {
-        setYScale('K')
-      } else if (countY[1] > 7 && countY[1] <= 10) {
-        setYScale('M')
-      } else if (countY[1] > 10) {
-        setYScale('G')
-      }
+    if (g === 1) {
+      // One axis for every signal, so the largest one decides
+      setYScale(prefixFor([].concat(...data.y_points)))
     }
   }
 
@@ -1053,18 +1058,28 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                           )
                         }
                         return (
-                          <Graph
-                            labels={filteredData.labels}
-                            x={filteredData.x_points}
-                            y={filteredData.y_points}
-                            xscale={xscale}
-                            yscale={yscale}
-                            precision={precision}
-                            probeColors={filteredData.probeColors}
-                            stacked={!isOverlapping}
-                            showLegend={false}
-                            showPeaks={showPeaks}
-                          />
+                          <>
+                            <Graph
+                              labels={filteredData.labels}
+                              x={filteredData.x_points}
+                              y={filteredData.y_points}
+                              xscale={xscale}
+                              yscale={yscale}
+                              precision={precision}
+                              probeColors={filteredData.probeColors}
+                              stacked={!isOverlapping}
+                              showLegend={false}
+                              showPeaks={showPeaks}
+                            />
+                            <PhaseGraph
+                              labels={filteredData.labels}
+                              x={filteredData.x_points}
+                              phases={filteredData.phases}
+                              xscale={xscale}
+                              precision={precision}
+                              probeColors={filteredData.probeColors}
+                            />
+                          </>
                         )
                       })()}
                       {compare && comparingSim && <div style={{ display: 'flex' }}>
@@ -1074,8 +1089,8 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                               <TableRow>
                                 <TableCell></TableCell>
                                 {
-                                  result.graph.labels.map(ele => {
-                                    return <TableCell key={ele} align="center">{ele}</TableCell>
+                                  graphColumns(result.graph).map(({ label }) => {
+                                    return <TableCell key={label} align="center">{label}</TableCell>
                                   })
                                 }
                               </TableRow>
@@ -1083,18 +1098,16 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                             <TableBody>
                               <TableRow>
                                 <TableCell>Max value</TableCell>
-                                <TableCell align="center">{(Math.max(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
                                 {
-                                  result.graph.y_points.map(ele => {
-                                    return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  graphColumns(result.graph).map(({ label, values, prefix }) => {
+                                    return <TableCell key={label} align="center">{withPrefix(Math.max(...values), prefix, precision)}</TableCell>
                                   })}
                               </TableRow>
                               <TableRow>
                                 <TableCell>Min value</TableCell>
-                                <TableCell align="center">{(Math.min(...result.graph.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
                                 {
-                                  result.graph.y_points.map(ele => {
-                                    return <TableCell key={ele} align="center">{Math.min(...ele) / scales[yscale]}</TableCell>
+                                  graphColumns(result.graph).map(({ label, values, prefix }) => {
+                                    return <TableCell key={label} align="center">{withPrefix(Math.min(...values), prefix, precision)}</TableCell>
                                   })}
                               </TableRow>
                             </TableBody>
@@ -1106,8 +1119,8 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                               <TableRow>
                                 <TableCell></TableCell>
                                 {
-                                  comparingSim.labels.map(ele => {
-                                    return <TableCell key={ele} align="center">{ele}</TableCell>
+                                  graphColumns(comparingSim).map(({ label }) => {
+                                    return <TableCell key={label} align="center">{label}</TableCell>
                                   })
                                 }
                               </TableRow>
@@ -1115,18 +1128,16 @@ export default function SimulationScreen ({ open, close, isResult, taskId, simTy
                             <TableBody>
                               <TableRow>
                                 <TableCell>Max value</TableCell>
-                                <TableCell align="center">{(Math.max(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
                                 {
-                                  comparingSim.y_points.map(ele => {
-                                    return <TableCell key={ele} align="center">{(Math.max(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  graphColumns(comparingSim).map(({ label, values, prefix }) => {
+                                    return <TableCell key={label} align="center">{withPrefix(Math.max(...values), prefix, precision)}</TableCell>
                                   })}
                               </TableRow>
                               <TableRow>
                                 <TableCell>Min value</TableCell>
-                                <TableCell align="center">{(Math.min(...comparingSim.x_points) / scales[xscale]).toFixed(precision)} </TableCell>
                                 {
-                                  comparingSim.y_points.map(ele => {
-                                    return <TableCell key={ele} align="center">{(Math.min(...ele) / scales[yscale]).toFixed(precision)}</TableCell>
+                                  graphColumns(comparingSim).map(({ label, values, prefix }) => {
+                                    return <TableCell key={label} align="center">{withPrefix(Math.min(...values), prefix, precision)}</TableCell>
                                   })}
                               </TableRow>
                             </TableBody>

@@ -14,7 +14,7 @@ jobs:
 
     - name: Build the docker-compose stack
       run: |
-        cp .env .env.prod
+        cp .env.example .env.prod
         docker-compose -f docker-compose.prod.yml --env-file .env.prod pull --ignore-pull-failures
         docker-compose -f docker-compose.prod.yml --env-file .env.prod build
     - name: Run the docker-compose step

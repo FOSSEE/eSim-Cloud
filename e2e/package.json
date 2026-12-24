@@ -1,0 +1,11 @@
+{
+  "name": "esim-cloud-e2e",
+  "private": true,
+  "description": "Headless Playwright regression suite for eSim Cloud",
+  "scripts": {
+    "test": "./run.sh"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

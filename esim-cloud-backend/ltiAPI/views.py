@@ -1,28 +1,24 @@
-from email import message
-from sre_constants import SUCCESS
-import traceback
-import datetime
+from urllib.parse import urlencode
 
-from requests import session
 from .serializers import consumerSerializer, consumerResponseSerializer, \
     SubmissionSerializer, GetSubmissionsSerializer, consumerExistsSerializer, \
     ArduinoConsumerSerializer, ArduinoConsumerResponseSerializer, \
     GetArduinoSubmissionsSerializer, ArduinoLTISimulationDataSerializer
-from .utils import consumers, get_reverse, message_identifier, ArduinoConsumers
+from .utils import consumer_credentials, get_reverse
 from .models import ltiSession, lticonsumer, Submission, ArduinLTIConsumer, \
     ArduinoLTISession, ArduinoSubmission, ArduinoLTISimData
-from saveAPI.models import StateSave, ArduinoModelSimulationData
-from simulationAPI.models import simulation
+from saveAPI.models import StateSave
 from drf_yasg.utils import swagger_auto_schema
 from django.conf import settings
 from saveAPI.serializers import StateSaveSerializer
 from django.views import View
 from rest_framework import status
+from rest_framework.generics import get_object_or_404
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from django.db.models import Q
-from django.http import HttpResponseRedirect
+from django.db.models import F, Q
+from django.http import Http404, HttpResponseRedirect
 from django.shortcuts import render
 from pylti.common import LTIException, verify_request_common
 from .process_submission import arduino_eval, process_submission
@@ -33,17 +29,27 @@ def denied(r):
     return render(r, 'ltiAPI/denied.html')
 
 
-class LTIExist(APIView):
+class OwnerView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def owned_consumer(self, model, *args, **kwargs):
+        try:
+            return get_object_or_404(
+                model, *args, model_schematic__owner=self.request.user,
+                **kwargs)
+        except model.MultipleObjectsReturned:
+            raise Http404
+
+
+class LTIExist(OwnerView):
 
     def get(self, request, save_id):
-        try:
-            consumer = lticonsumer.objects.get(
-                Q(model_schematic__save_id=save_id) |
-                Q(initial_schematic__save_id=save_id))
-        except lticonsumer.DoesNotExist:
-            return Response(data={"error": "LTIConsumer Not found"},
-                            status=status.HTTP_404_NOT_FOUND)
+        consumer = self.owned_consumer(
+            lticonsumer, Q(model_schematic__save_id=save_id) |
+            Q(initial_schematic__save_id=save_id))
         host = request.get_host()
+        if consumer.initial_schematic_id:
+            save_id = consumer.initial_schematic.save_id
         save_id = str(save_id)
         init_sch_serialized = StateSaveSerializer(
             instance=consumer.initial_schematic)
@@ -67,17 +73,15 @@ class LTIExist(APIView):
                         status=status.HTTP_200_OK)
 
 
-class ArduinoLTIExist(APIView):
+class ArduinoLTIExist(OwnerView):
 
     def get(self, request, save_id):
-        try:
-            consumer = ArduinLTIConsumer.objects.get(
-                Q(model_schematic__save_id=save_id) |
-                Q(initial_schematic__save_id=save_id))
-        except ArduinLTIConsumer.DoesNotExist:
-            return Response(data={"error": "LTIConsumer Not found"},
-                            status=status.HTTP_404_NOT_FOUND)
+        consumer = self.owned_consumer(
+            ArduinLTIConsumer, Q(model_schematic__save_id=save_id) |
+            Q(initial_schematic__save_id=save_id))
         host = request.get_host()
+        if consumer.initial_schematic_id:
+            save_id = consumer.initial_schematic.save_id
         save_id = str(save_id)
         init_sch_serialized = StateSaveSerializer(
             instance=consumer.initial_schematic)
@@ -105,12 +109,9 @@ class ArduinoLTIExist(APIView):
 
 class ArduinoLTIViewCode(APIView):
     def get(self, request, ltiID):
-        try:
-            ltisess = ArduinoLTISession.objects.get(id=ltiID)
-        except ArduinoLTISession.DoesNotExist:
-            return Response(data={"error": "LTISession Not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-        consumer = ArduinLTIConsumer.objects.get(id=ltisess.lti_consumer_id)
+        session = get_object_or_404(
+            ArduinoLTISession, pk=ltiID, lti_consumer__isnull=False)
+        consumer = session.lti_consumer
         return Response(data={"view": consumer.view_code},
                         status=status.HTTP_200_OK)
 
@@ -129,33 +130,28 @@ class LTIAllConsumers(APIView):
                         status=status.HTTP_200_OK)
 
 
-class LTIBuildApp(APIView):
+class LTIBuildApp(OwnerView):
 
     @swagger_auto_schema(request_body=consumerSerializer,
                          responses={201: consumerResponseSerializer})
     def post(self, request):
-        serialized = consumerSerializer(data=request.data)
-        temp = lticonsumer.objects.filter(
-            initial_schematic=request.data['model_schematic']
-        ).count()
-        if temp > 0:
-            return Response(data={"error": "Model schematic cannot be initial \
-                                  schematic for other LTI apps"},
-                            status=status.HTTP_400_BAD_REQUEST)
+        serialized = consumerSerializer(
+            data=request.data, context={'request': request})
         if serialized.is_valid():
-            serialized.save()
-            id = serialized.data.get("initial_schematic")
-            if id is not None:
-                saved_state = StateSave.objects.get(id=id)
+            model = serialized.validated_data['model_schematic']
+            if not lticonsumer.objects.filter(
+                    initial_schematic=model).exists():
+                consumer = serialized.save()
+                saved_state = consumer.initial_schematic
                 saved_state.shared = True
-                saved_state.save()
+                saved_state.save(update_fields=['shared'])
                 host = request.get_host()
                 protocol = 'https://' if request.is_secure() else 'http://'
                 url = protocol + host + "/api/lti/auth/" + \
                     str(saved_state.save_id) + "/"
                 response_data = {
                     "consumer_key": serialized.data.get('consumer_key'),
-                    "secret_key": serialized.data.get('secret_key'),
+                    "secret_key": consumer.secret_key,
                     "config_url": url,
                     "score": serialized.data.get('score'),
                     "initial_schematic": str(serialized.data[
@@ -166,7 +162,6 @@ class LTIBuildApp(APIView):
                     "id": serialized.data['id'],
                     "sim_params": serialized.data['sim_params']
                 }
-                print("Recieved POST for LTI APP:", response_data)
                 response_serializer = consumerResponseSerializer(
                     data=response_data
                 )
@@ -176,42 +171,34 @@ class LTIBuildApp(APIView):
                 else:
                     return Response(response_serializer.errors,
                                     status=status.HTTP_400_BAD_REQUEST)
-            else:
-                return Response({"error": "Initial Schematic not provided"},
-                                status=status.HTTP_400_BAD_REQUEST)
-        else:
-            return Response(serialized.errors,
+            return Response(data={"error": "Model schematic cannot be initial "
+                                  "schematic for other LTI apps"},
                             status=status.HTTP_400_BAD_REQUEST)
+        return Response(serialized.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
-class ArduinoLTIBuildApp(APIView):
+class ArduinoLTIBuildApp(OwnerView):
 
     @swagger_auto_schema(request_body=ArduinoConsumerSerializer,
                          responses={201: ArduinoConsumerResponseSerializer})
     def post(self, request):
-        # print(request.headers)
-        serialized = ArduinoConsumerSerializer(data=request.data)
-        temp = ArduinLTIConsumer.objects.filter(
-            initial_schematic=request.data['model_schematic']
-        ).count()
-        if temp > 0:
-            return Response(data={"error": "Model schematic cannot be initial \
-                                  schematic for other LTI apps"},
-                            status=status.HTTP_400_BAD_REQUEST)
+        serialized = ArduinoConsumerSerializer(
+            data=request.data, context={'request': request})
         if serialized.is_valid():
-            serialized.save()
-            id = serialized.data.get("initial_schematic")
-            if id is not None:
-                saved_state = StateSave.objects.get(id=id)
+            model = serialized.validated_data['model_schematic']
+            if not ArduinLTIConsumer.objects.filter(
+                    initial_schematic=model).exists():
+                consumer = serialized.save()
+                saved_state = consumer.initial_schematic
                 saved_state.shared = True
-                saved_state.save()
+                saved_state.save(update_fields=['shared'])
                 host = request.get_host()
                 protocol = 'https://' if request.is_secure() else 'http://'
                 url = protocol + host + "/api/lti/arduino/auth/" + \
                     str(saved_state.save_id) + "/"
                 response_data = {
                     "consumer_key": serialized.data.get('consumer_key'),
-                    "secret_key": serialized.data.get('secret_key'),
+                    "secret_key": consumer.secret_key,
                     "config_url": url,
                     "score": serialized.data.get('score'),
                     "initial_schematic": str(serialized.data[
@@ -223,7 +210,6 @@ class ArduinoLTIBuildApp(APIView):
                     "view_code": serialized.data['view_code'],
                     "con_weightage": serialized.data['con_weightage']
                 }
-                print("Recieved POST for LTI APP:", response_data)
                 response_serializer = ArduinoConsumerResponseSerializer(
                     data=response_data
                 )
@@ -233,47 +219,30 @@ class ArduinoLTIBuildApp(APIView):
                 else:
                     return Response(response_serializer.errors,
                                     status=status.HTTP_400_BAD_REQUEST)
-            else:
-                return Response({"error": "Initial Schematic not provided"},
-                                status=status.HTTP_400_BAD_REQUEST)
-        else:
-            return Response(serialized.errors,
+            return Response(data={"error": "Model schematic cannot be initial "
+                                  "schematic for other LTI apps"},
                             status=status.HTTP_400_BAD_REQUEST)
+        return Response(serialized.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
-class LTIUpdateAPP(APIView):
+class LTIUpdateAPP(OwnerView):
 
     @swagger_auto_schema(request_body=consumerSerializer)
     def post(self, request):
-        serialized = consumerSerializer(data=request.data)
-        try:
-            consumer = lticonsumer.objects.get(id=request.data['id'])
-        except lticonsumer.DoesNotExist:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
+        consumer = self.owned_consumer(lticonsumer, pk=request.data.get('id'))
+        serialized = consumerSerializer(
+            consumer, data=request.data, context={'request': request})
         if serialized.is_valid():
-            try:
-                sim = simulation.objects.get(
-                    id=serialized.data.get('test_case'))
-            except simulation.DoesNotExist:
-                sim = None
+            consumer = serialized.save()
+            consumer.initial_schematic.shared = True
+            consumer.initial_schematic.save(update_fields=['shared'])
             host = request.get_host()
             protocol = 'https://' if request.is_secure() else 'http://'
             url = protocol + host + "/api/lti/auth/" + \
-                str(consumer.model_schematic.save_id) + "/"
-            consumer.consumer_key = serialized.data.get('consumer_key')
-            consumer.secret_key = serialized.data.get('secret_key')
-            consumer.score = serialized.data.get('score')
-            consumer.model_schematic = StateSave.objects.get(
-                id=serialized.data.get('model_schematic'))
-            consumer.initial_schematic = StateSave.objects.get(
-                id=serialized.data.get('initial_schematic'))
-            consumer.test_case = sim
-            consumer.scored = serialized.data.get('scored')
-            consumer.sim_params = serialized.data.get('sim_params')
-            consumer.save()
+                str(consumer.initial_schematic.save_id) + "/"
             response_data = {
                 "consumer_key": serialized.data.get('consumer_key'),
-                "secret_key": serialized.data.get('secret_key'),
+                "secret_key": consumer.secret_key,
                 "config_url": url,
                 "score": serialized.data.get('score'),
                 "initial_schematic": str(serialized.data[
@@ -290,40 +259,25 @@ class LTIUpdateAPP(APIView):
                             status=status.HTTP_400_BAD_REQUEST)
 
 
-class ArduinoLTIUpdateAPP(APIView):
+class ArduinoLTIUpdateAPP(OwnerView):
 
     @swagger_auto_schema(request_body=ArduinoConsumerSerializer)
     def post(self, request):
-        serialized = ArduinoConsumerSerializer(data=request.data)
-        try:
-            consumer = ArduinLTIConsumer.objects.get(id=request.data['id'])
-        except ArduinLTIConsumer.DoesNotExist:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
+        consumer = self.owned_consumer(
+            ArduinLTIConsumer, pk=request.data.get('id'))
+        serialized = ArduinoConsumerSerializer(
+            consumer, data=request.data, context={'request': request})
         if serialized.is_valid():
-            try:
-                sim = ArduinoModelSimulationData.objects.get(
-                    id=serialized.data.get('test_case'))
-            except ArduinoModelSimulationData.DoesNotExist:
-                sim = None
+            consumer = serialized.save()
+            consumer.initial_schematic.shared = True
+            consumer.initial_schematic.save(update_fields=['shared'])
             host = request.get_host()
             protocol = 'https://' if request.is_secure() else 'http://'
             url = protocol + host + "/api/lti/arduino/auth/" + \
-                str(consumer.model_schematic.save_id) + "/"
-            consumer.consumer_key = serialized.data.get('consumer_key')
-            consumer.secret_key = serialized.data.get('secret_key')
-            consumer.score = serialized.data.get('score')
-            consumer.model_schematic = StateSave.objects.get(
-                id=serialized.data.get('model_schematic'))
-            consumer.initial_schematic = StateSave.objects.get(
-                id=serialized.data.get('initial_schematic'))
-            consumer.test_case = sim
-            consumer.scored = serialized.data.get('scored')
-            consumer.sim_params = serialized.data.get('sim_params')
-            consumer.view_code = serialized.data.get('view_code')
-            consumer.save()
+                str(consumer.initial_schematic.save_id) + "/"
             response_data = {
                 "consumer_key": serialized.data.get('consumer_key'),
-                "secret_key": serialized.data.get('secret_key'),
+                "secret_key": consumer.secret_key,
                 "config_url": url,
                 "score": serialized.data.get('score'),
                 "initial_schematic": str(serialized.data[
@@ -341,43 +295,28 @@ class ArduinoLTIUpdateAPP(APIView):
                             status=status.HTTP_400_BAD_REQUEST)
 
 
-class LTIDeleteApp(APIView):
+class LTIDeleteApp(OwnerView):
 
     def delete(self, request, id):
-        queryset = lticonsumer.objects.all()
-        try:
-            consumer = queryset.get(model_schematic=id)
-            consumer.delete()
-            return Response(data={"Message": "Successfully deleted!"},
-                            status=status.HTTP_204_NO_CONTENT)
-        except lticonsumer.DoesNotExist:
-            return Response(status=status.HTTP_404_NOT_FOUND)
+        consumer = self.owned_consumer(lticonsumer, model_schematic=id)
+        consumer.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class ArduinoLTIDeleteApp(APIView):
+class ArduinoLTIDeleteApp(OwnerView):
 
     def delete(self, request, id):
-        queryset = ArduinLTIConsumer.objects.all()
-        try:
-            consumer = queryset.get(model_schematic=id)
-            consumer.delete()
-            return Response(data={"Message": "Successfully deleted!"},
-                            status=status.HTTP_204_NO_CONTENT)
-        except ArduinLTIConsumer.DoesNotExist:
-            return Response(status=status.HTTP_404_NOT_FOUND)
+        consumer = self.owned_consumer(ArduinLTIConsumer, model_schematic=id)
+        consumer.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class LTIConfigView(View):
     def get(self, request, save_id):
         try:
-            saved_state = StateSave.objects.get(save_id=save_id)
-        except StateSave.DoesNotExist:
+            saved_state = StateSave.objects.get(save_id=save_id, shared=True)
+        except (StateSave.DoesNotExist, StateSave.MultipleObjectsReturned):
             return render(request, 'ltiAPI/denied.html')
-        if saved_state.shared:
-            pass
-        else:
-            saved_state.shared = True
-            saved_state.save()
         domain = self.request.get_host()
         launch_url = '%s://%s/%s' % (
             self.request.scheme, domain,
@@ -396,142 +335,88 @@ class LTIConfigView(View):
 
 
 class LTIAuthView(APIView):
-    """POST handler for the LTI login POST back call"""
+    """Verify the assignment's launch before creating a student session."""
+    permission_classes = (AllowAny,)
+    consumer_model = lticonsumer
+    session_model = ltiSession
+
+    def editor_path(self):
+        return "/eda/#editor"
 
     def post(self, request, save_id):
         params = {key: request.data[key] for key in request.data}
-        consumers_dict = consumers()
-        url = request.build_absolute_uri()
-        headers = request.META
-        # Define the redirect url
-        host = request.get_host()
-        _ = headers.pop('HTTP_COOKIE', None)
-        if 'HTTP_SEC_FETCH_DEST' not in headers:
-            headers['HTTP_SEC_FETCH_DEST'] = 'iframe'
-        if 'HTTP_SEC_FETCH_MODE' not in headers:
-            headers['HTTP_SEC_FETCH_MODE'] = 'navigate'
-        if 'HTTP_SEC_FETCH_SITE' not in headers:
-            headers['HTTP_SEC_FETCH_SITE'] = 'cross-site'
-        print("params:", params)
-        print("headers:", headers)
-        print("host:", host)
-        print("url:", url)
+        headers = request.META.copy()
+        headers.pop('HTTP_COOKIE', None)
+        headers.setdefault('HTTP_SEC_FETCH_DEST', 'iframe')
+        headers.setdefault('HTTP_SEC_FETCH_MODE', 'navigate')
+        headers.setdefault('HTTP_SEC_FETCH_SITE', 'cross-site')
         ltikeys = ['user_id', 'lis_result_sourcedid',
                    'lis_outcome_service_url', 'oauth_nonce',
                    'oauth_timestamp', 'oauth_consumer_key',
                    'oauth_signature_method',
                    'oauth_version', 'oauth_signature']
         ltidata = {key: params.get(key) for key in ltikeys}
-        current_time = datetime.datetime.now().timestamp()
-        time_diff = abs(current_time - float(ltidata['oauth_timestamp']))
-        if time_diff > 19800 and time_diff < 20000:
-            ltidata['oauth_timestamp'] = current_time
-            params['oauth_timestamp'] = current_time
-        lti_session = ltiSession.objects.create(**ltidata)
-        print("Got POST for validating LTI consumer")
+        ltidata['oauth_version'] = params.get('oauth_version', '1.0')
+        if not all(ltidata[key] for key in ltikeys
+                   if key.startswith('oauth_')):
+            return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
         try:
-            i = lticonsumer.objects.get(consumer_key=request.data.get(
-                'oauth_consumer_key'), initial_schematic__save_id=save_id
-            )
-            lti_session.lti_consumer = i
-            lti_session.save()
-        except lticonsumer.DoesNotExist:
-            print("Consumer does not exist on backend")
+            consumer = self.consumer_model.objects.get(
+                consumer_key=ltidata['oauth_consumer_key'],
+                initial_schematic__save_id=save_id)
+            verified = verify_request_common(
+                consumer_credentials(consumer), request.build_absolute_uri(),
+                request.method, headers, params)
+        except (self.consumer_model.DoesNotExist,
+                self.consumer_model.MultipleObjectsReturned, LTIException):
+            return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
+        if verified is False:
             return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
 
-        protocol = 'https://' if request.is_secure() else 'http://'
-        if(not i.model_schematic.is_arduino):
-            next_url = protocol + host + "/eda/#editor?id=" + \
-                    str(i.initial_schematic.save_id) + "&branch=" \
-                    + str(i.initial_schematic.branch) + "&version=" \
-                    + str(i.initial_schematic.version) \
-                    + "&lti_id=" + str(lti_session.id) + "&lti_user_id=" + \
-                    lti_session.user_id \
-                    + "&lti_nonce=" + lti_session.oauth_nonce
-        try:
-            print("Got verification request")
-            verify_request_common(consumers_dict, url,
-                                  request.method, headers, params)
-            print("Verified consumer")
-            # grade = LTIPostGrade(params, request)
-            return HttpResponseRedirect(next_url)
-        except LTIException:
-            traceback.print_exc()
-            return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
+        session = self.session_model.objects.create(
+            lti_consumer=consumer, **ltidata)
+        initial = consumer.initial_schematic
+        query = urlencode({
+            'id': initial.save_id, 'branch': initial.branch,
+            'version': initial.version, 'lti_id': session.id,
+            'lti_user_id': session.user_id or '',
+            'lti_nonce': session.oauth_nonce
+        })
+        return HttpResponseRedirect(request.build_absolute_uri(
+            self.editor_path() + '?' + query))
 
 
-class ArduinoLTIAuthView(APIView):
-    """POST handler for the LTI login POST back call"""
+class ArduinoLTIAuthView(LTIAuthView):
+    consumer_model = ArduinLTIConsumer
+    session_model = ArduinoLTISession
 
-    def post(self, request, save_id):
-        params = {key: request.data[key] for key in request.data}
-        consumers_dict = ArduinoConsumers()
-        url = request.build_absolute_uri()
-        headers = request.META
-        # Define the redirect url
-        host = request.get_host()
-        _ = headers.pop('HTTP_COOKIE', None)
-        if 'HTTP_SEC_FETCH_DEST' not in headers:
-            headers['HTTP_SEC_FETCH_DEST'] = 'iframe'
-        if 'HTTP_SEC_FETCH_MODE' not in headers:
-            headers['HTTP_SEC_FETCH_MODE'] = 'navigate'
-        if 'HTTP_SEC_FETCH_SITE' not in headers:
-            headers['HTTP_SEC_FETCH_SITE'] = 'cross-site'
-        print("params:", params)
-        print("headers:", headers)
-        print("host:", host)
-        print("url:", url)
-        ltikeys = ['user_id', 'lis_result_sourcedid',
-                   'lis_outcome_service_url', 'oauth_nonce',
-                   'oauth_timestamp', 'oauth_consumer_key',
-                   'oauth_signature_method',
-                   'oauth_version', 'oauth_signature']
-        ltidata = {key: params.get(key) for key in ltikeys}
-        current_time = datetime.datetime.now().timestamp()
-        time_diff = abs(current_time - float(ltidata['oauth_timestamp']))
-        if time_diff > 19800 and time_diff < 20000:
-            ltidata['oauth_timestamp'] = current_time
-            params['oauth_timestamp'] = current_time
-        lti_session = ArduinoLTISession.objects.create(**ltidata)
-        print("Got POST for validating LTI consumer")
-        try:
-            i = ArduinLTIConsumer.objects.get(consumer_key=request.data.get(
-                'oauth_consumer_key'), initial_schematic__save_id=save_id
-            )
-            lti_session.lti_consumer = i
-            lti_session.save()
-        except ArduinLTIConsumer.DoesNotExist:
-            print("Consumer does not exist on backend")
-            return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
+    def editor_path(self):
+        if settings.DEBUG:
+            return "/arduino/#/simulator"
+        return "/arduino/#simulator"
 
-        protocol = 'https://' if request.is_secure() else 'http://'
-        if(i.model_schematic.is_arduino):
-            if(settings.DEBUG):
-                next_url = protocol + host + "/arduino/#/simulator?id=" + \
-                        str(i.initial_schematic.save_id) + "&branch=" \
-                        + str(i.initial_schematic.branch) + "&version=" \
-                        + str(i.initial_schematic.version) \
-                        + "&lti_id=" + str(lti_session.id) + "&lti_user_id=" \
-                        + lti_session.user_id \
-                        + "&lti_nonce=" + lti_session.oauth_nonce
-            else:
-                next_url = protocol + host + "/arduino/#simulator?id=" + \
-                        str(i.initial_schematic.save_id) + "&branch=" \
-                        + str(i.initial_schematic.branch) + "&version=" \
-                        + str(i.initial_schematic.version) \
-                        + "&lti_id=" + str(lti_session.id) + "&lti_user_id=" \
-                        + lti_session.user_id \
-                        + "&lti_nonce=" + lti_session.oauth_nonc
-        try:
-            print("Got verification request")
-            verify_request_common(consumers_dict, url,
-                                  request.method, headers, params)
-            print("Verified consumer")
-            # grade = LTIPostGrade(params, request)
-            return HttpResponseRedirect(next_url)
-        except LTIException:
-            traceback.print_exc()
-            return HttpResponseRedirect(get_reverse('ltiAPI:denied'))
+
+def submission_session(model, request):
+    data = request.data.get('ltisession')
+    if not isinstance(data, dict) or not data.get('oauth_nonce'):
+        raise Http404
+    return get_object_or_404(
+        model, pk=data.get('id'), user_id=data.get('user_id'),
+        oauth_nonce=data['oauth_nonce'],
+        oauth_consumer_key=F('lti_consumer__consumer_key'))
+
+
+def submission_schematic(request):
+    # A student submits a new copy, never the assignment itself.
+    owner = request.user if request.user.is_authenticated else None
+    try:
+        return get_object_or_404(
+            StateSave, save_id=request.data.get('schematic'), owner=owner,
+            model_schematic__isnull=True, initial_schematic__isnull=True,
+            arduino_model_schematic__isnull=True,
+            arduino_initial_schematic__isnull=True)
+    except StateSave.MultipleObjectsReturned:
+        raise Http404
 
 
 class LTIPostGrade(APIView):
@@ -545,22 +430,27 @@ class LTIPostGrade(APIView):
         :return: True if post successful and score valid
         :exception: LTIPostMessageException if call failed
         """
-        try:
-            lti_session = ltiSession.objects.get(
-                id=request.data["ltisession"]["id"])
-        except ltiSession.DoesNotExist:
-            return Response(data={
-                "error": "No LTI session exists for this ID"
-            }, status=status.HTTP_400_BAD_REQUEST)
-        consumer = lticonsumer.objects.get(id=lti_session.lti_consumer.id)
-        try:
-            sim = simulation.objects.get(id=request.data['student_simulation'])
-        except simulation.DoesNotExist:
-            sim = None
-        schematic = StateSave.objects.get(save_id=request.data["schematic"])
+        lti_session = submission_session(ltiSession, request)
+        consumer = lti_session.lti_consumer
+        sim_id = request.data.get('student_simulation')
+        simulations = lti_session.simulations
+        sim = (get_object_or_404(simulations, pk=sim_id)
+               if sim_id is not None else None)
+        schematic = submission_schematic(request)
+        if sim and sim.result is None:
+            return Response(
+                data={"message": "Your simulation has not finished yet. "
+                                 "Submit again when it has."},
+                status=status.HTTP_409_CONFLICT)
+        if sim and consumer.test_case and \
+                'data' not in (consumer.test_case.result or {}):
+            return Response(
+                data={"message": "This assignment has no usable reference "
+                                 "result. Tell your teacher."},
+                status=status.HTTP_409_CONFLICT)
         schematic.shared = True
         schematic.is_submission = True
-        schematic.save()
+        schematic.save(update_fields=['shared', 'is_submission'])
         if(sim and consumer.test_case):
             score, comparison_result, rubric_breakdown = process_submission(
                 consumer.test_case.result, sim.result, consumer.sim_params,
@@ -606,6 +496,7 @@ class LTIPostGrade(APIView):
             }
         return Response(data=response_data, status=status.HTTP_200_OK)
 
+
 class ArduinoLTIPostGrade(APIView):
     permission_classes = [AllowAny, ]
 
@@ -617,24 +508,16 @@ class ArduinoLTIPostGrade(APIView):
         :return: True if post successful and score valid
         :exception: LTIPostMessageException if call failed
         """
-        try:
-            lti_session = ArduinoLTISession.objects.get(
-                id=request.data["ltisession"]["id"])
-        except ArduinoLTISession.DoesNotExist:
-            return Response(data={
-                "error": "No LTI session exists for this ID"
-            }, status=status.HTTP_400_BAD_REQUEST)
-        consumer = ArduinLTIConsumer.objects.get(
-            id=lti_session.lti_consumer.id)
-        try:
-            sim = ArduinoLTISimData.objects.get(
-                id=request.data['student_simulation'])
-        except ArduinoLTISimData.DoesNotExist:
-            sim = None
-        schematic = StateSave.objects.get(save_id=request.data["schematic"])
+        lti_session = submission_session(ArduinoLTISession, request)
+        consumer = lti_session.lti_consumer
+        sim_id = request.data.get('student_simulation')
+        simulations = ArduinoLTISimData.objects.filter(session_id=lti_session)
+        sim = (get_object_or_404(simulations, pk=sim_id)
+               if sim_id is not None else None)
+        schematic = submission_schematic(request)
         schematic.shared = True
         schematic.is_submission = True
-        schematic.save()
+        schematic.save(update_fields=['shared', 'is_submission'])
         if(sim and consumer.test_case):
             score, evaluated = arduino_eval(consumer.test_case.result,
                                             sim.result, consumer.con_weightage,
@@ -674,12 +557,12 @@ class ArduinoLTIPostGrade(APIView):
             }
         return Response(data=response_data, status=status.HTTP_200_OK)
 
-class GetLTISubmission(APIView):
-    permission_classes = [IsAuthenticated, ]
+
+class GetLTISubmission(OwnerView):
 
     def get(self, request, save_id, version, branch):
-        consumer = lticonsumer.objects.get(
-            model_schematic__save_id=save_id,
+        consumer = self.owned_consumer(
+            lticonsumer, model_schematic__save_id=save_id,
             model_schematic__branch=branch,
             model_schematic__version=version)
         # print(consumer)
@@ -689,12 +572,11 @@ class GetLTISubmission(APIView):
         return Response(serialized.data, status=status.HTTP_200_OK)
 
 
-class GetArduinoLTISubmission(APIView):
-    permission_classes = [IsAuthenticated, ]
+class GetArduinoLTISubmission(OwnerView):
 
     def get(self, request, save_id, version, branch):
-        consumer = ArduinLTIConsumer.objects.get(
-            model_schematic__save_id=save_id,
+        consumer = self.owned_consumer(
+            ArduinLTIConsumer, model_schematic__save_id=save_id,
             model_schematic__branch=branch,
             model_schematic__version=version)
         # print(consumer)
@@ -704,20 +586,15 @@ class GetArduinoLTISubmission(APIView):
         return Response(serialized.data, status=status.HTTP_200_OK)
 
 
-class ResendGradePassback(APIView):
+class ResendGradePassback(OwnerView):
     """
     Manually retrigger grade passback for a submission stuck at
     'failed' status.
     """
-    permission_classes = [IsAuthenticated, ]
-
     def post(self, request, submission_id):
-        try:
-            submission = Submission.objects.get(id=submission_id)
-        except Submission.DoesNotExist:
-            return Response(
-                data={"error": "Submission not found"},
-                status=status.HTTP_404_NOT_FOUND)
+        submission = get_object_or_404(
+            Submission, id=submission_id,
+            project__model_schematic__owner=request.user)
         submission.passback_status = 'pending'
         submission.save()
         send_grade_passback.delay(submission.id)
@@ -726,19 +603,14 @@ class ResendGradePassback(APIView):
             status=status.HTTP_200_OK)
 
 
-class ArduinoResendGradePassback(APIView):
+class ArduinoResendGradePassback(OwnerView):
     """
     Arduino variant of ResendGradePassback.
     """
-    permission_classes = [IsAuthenticated, ]
-
     def post(self, request, submission_id):
-        try:
-            submission = ArduinoSubmission.objects.get(id=submission_id)
-        except ArduinoSubmission.DoesNotExist:
-            return Response(
-                data={"error": "Submission not found"},
-                status=status.HTTP_404_NOT_FOUND)
+        submission = get_object_or_404(
+            ArduinoSubmission, id=submission_id,
+            project__model_schematic__owner=request.user)
         submission.passback_status = 'pending'
         submission.save()
         send_arduino_grade_passback.delay(submission.id)
@@ -747,24 +619,17 @@ class ArduinoResendGradePassback(APIView):
             status=status.HTTP_200_OK)
 
 
-class LTISubmissionAnalytics(APIView):
+class LTISubmissionAnalytics(OwnerView):
     """
     Aggregated analytics for all submissions to a given LTI consumer:
     score distribution, average/median score, and the most common
     per-parameter failure points across the class.
     """
-    permission_classes = [IsAuthenticated, ]
-
     def get(self, request, consumer_id):
         import statistics
         from collections import Counter
 
-        try:
-            consumer = lticonsumer.objects.get(id=consumer_id)
-        except lticonsumer.DoesNotExist:
-            return Response(
-                data={"error": "LTI consumer not found"},
-                status=status.HTTP_404_NOT_FOUND)
+        consumer = self.owned_consumer(lticonsumer, id=consumer_id)
 
         submissions = consumer.submission_set.all()
         scores = [s.score for s in submissions if s.score is not None]
@@ -831,45 +696,29 @@ class ArduinoLTISimulationDataView(APIView):
     permission_classes = (AllowAny,)
     methods = ['GET', 'POST']
 
+    def session_for_circuit(self, save_id, lti_id):
+        # The simulator opens the initial circuit or a submitted copy.
+        return get_object_or_404(
+            ArduinoLTISession.objects.distinct(),
+            Q(lti_consumer__initial_schematic_id=save_id) |
+            Q(arduinosubmission__schematic_id=save_id),
+            pk=lti_id, lti_consumer__isnull=False)
+
     @swagger_auto_schema(request_body=ArduinoLTISimulationDataSerializer)
     def post(self, request, save_id, lti_id):
-        try:
-            circuit = StateSave.objects.get(id=save_id)
-        except StateSave.DoesNotExist:
-            return Response({"error": "Circuit not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-
-        try:
-            session = ArduinoLTISession.objects.get(id=lti_id)
-        except ArduinoLTISession.DoesNotExist:
-            return Response({"error": "No LTI session found"})
-
-        if(not(len(request.data))):
+        session = self.session_for_circuit(save_id, lti_id)
+        if not request.data:
             return Response({"error": "Simulation data not passed"},
                             status=status.HTTP_400_BAD_REQUEST)
-        try:
-            ArduinoLTISimData(session_id=session,
-                              circuit_id=circuit,
-                              result=str(request.data)).save()
-        except Exception as e:
-            return Response({"error": "Record Not saved"}, status=500)
-        else:
-            return Response({"success": "Record Successfully Saved"},
-                            status=200)
+        ArduinoLTISimData.objects.create(
+            session_id=session, circuit_id_id=save_id,
+            result=str(request.data))
+        return Response({"success": "Record Successfully Saved"},
+                        status=status.HTTP_200_OK)
 
     def get(self, request, save_id, lti_id):
-        try:
-            circuit = StateSave.objects.get(id=save_id)
-        except StateSave.DoesNotExist:
-            return Response({"error": "Circuit not found"},
-                            status=status.HTTP_404_NOT_FOUND)
-        try:
-            queryset = ArduinoLTISimData.objects.filter(
-                session_id=lti_id,
-                circuit_id=circuit)
-            serial = ArduinoLTISimulationDataSerializer(queryset, many=True)
-            return Response(serial.data, status=200)
-        except Exception as e:
-            print(e)
-            return Response({"error": "No simulation data found"},
-                            status=status.HTTP_404_NOT_FOUND)
+        session = self.session_for_circuit(save_id, lti_id)
+        queryset = ArduinoLTISimData.objects.filter(
+            session_id=session, circuit_id=save_id)
+        serial = ArduinoLTISimulationDataSerializer(queryset, many=True)
+        return Response(serial.data, status=status.HTTP_200_OK)

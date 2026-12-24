@@ -13,34 +13,52 @@ Failure payload (celery task still SUCCEEDS, mirroring ngspice_helper):
 import glob
 import os
 import re
-import shutil
-import subprocess
+import signal
 import logging
-from pathlib import Path
-from django.conf import settings
+from . import sandbox
 from .vcd_parser import parse_vcd
 
 logger = logging.getLogger(__name__)
 
-STEP_TIMEOUT = 30  # seconds per subprocess step
 GHDL_DEFAULT_STOP_TIME = '1ms'
 
 _VHDL_ENTITY_RE = re.compile(r'^\s*entity\s+(\w+)\s+is', re.I | re.M)
 _VLOG_MODULE_RE = re.compile(r'^\s*module\s+(\w+)', re.M)
 
 
-def _run(cmd, cwd):
-    """Run one toolchain step; returns (ok, combined_output)."""
-    try:
-        proc = subprocess.run(
-            cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=STEP_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return False, ' '.join(cmd) + ': timed out after %ss' % STEP_TIMEOUT
-    except FileNotFoundError:
-        return False, cmd[0] + ': simulator not installed on this server'
-    out = (proc.stdout or b'').decode('utf-8', errors='replace')
-    return proc.returncode == 0, out
+class Aborted(Exception):
+    """The worker lost this job; the result no longer matters."""
+
+
+class Toolchain:
+    """Runs the steps of one HDL job inside its sandbox."""
+
+    def __init__(self, workdir, time_limit, abort=None):
+        self.workdir = workdir
+        self.deadline = sandbox.Deadline(time_limit)
+        self.abort = abort
+        self.timed_out = False
+
+    def run(self, cmd):
+        """Run one toolchain step; returns (ok, combined_output)."""
+        try:
+            # iverilog and nvc start helper processes or threads
+            step = sandbox.run(cmd, self.workdir, self.deadline, self.abort,
+                               processes=64, memory=2048 * sandbox.MB)
+        except FileNotFoundError:
+            return False, cmd[0] + ': simulator not installed on this server'
+        if step.aborted:
+            raise Aborted()
+        out = (step.stdout + step.stderr).replace(self.workdir + '/', '')
+        if step.timed_out:
+            self.timed_out = True
+            return False, out + '\n%s: timed out after %gs' % (
+                cmd[0], self.deadline.seconds)
+        if step.returncode == -signal.SIGXFSZ:
+            out += ('\n%s: stopped, the output is larger than %d MB. Make '
+                    'sure the testbench ends the simulation.' % (
+                        cmd[0], sandbox.MAX_FILE // sandbox.MB))
+        return step.returncode == 0, out
 
 
 def _error_help(tool, output):
@@ -78,7 +96,8 @@ def _fail(tool, output):
 
 
 def _find_vcd(workdir):
-    vcds = sorted(glob.glob(os.path.join(workdir, '*.vcd')),
+    vcds = sorted((path for path in glob.glob(os.path.join(workdir, '*.vcd'))
+                   if not os.path.islink(path)),
                   key=os.path.getmtime, reverse=True)
     return vcds[0] if vcds else None
 
@@ -98,35 +117,37 @@ def _success(workdir, stdout):
     return parsed
 
 
-def _exec_iverilog(src_path, workdir):
+def _exec_iverilog(src_path, tools):
+    workdir = tools.workdir
     out_vvp = os.path.join(workdir, 'design.vvp')
-    ok, out1 = _run(['iverilog', '-g2012', '-o', out_vvp, src_path], workdir)
+    ok, out1 = tools.run(['iverilog', '-g2012', '-o', out_vvp, src_path])
     if not ok:
         return _fail('iverilog', out1)
     # -n: non-interactive; VCD lands in workdir because vvp runs there
-    ok, out2 = _run(['vvp', '-n', out_vvp], workdir)
+    ok, out2 = tools.run(['vvp', '-n', out_vvp])
     if not ok:
         return _fail('vvp', out2)
     return _success(workdir, out1 + out2)
 
 
-def _exec_ghdl(src_path, workdir, stop_time):
+def _exec_ghdl(src_path, tools, stop_time):
+    workdir = tools.workdir
     entities = _VHDL_ENTITY_RE.findall(open(src_path, errors='replace')
                                        .read())
     if not entities:
         return _fail('ghdl', 'No VHDL entity found in the source file.')
     top = entities[-1]  # convention: testbench entity declared last
     std = ['--std=08', '--workdir=' + workdir, '--work=work']
-    ok, out1 = _run(['ghdl', '-a'] + std + [src_path], workdir)
+    ok, out1 = tools.run(['ghdl', '-a'] + std + [src_path])
     if not ok:
         return _fail('ghdl', out1)
-    ok, out2 = _run(['ghdl', '-e'] + std + [top], workdir)
+    ok, out2 = tools.run(['ghdl', '-e'] + std + [top])
     if not ok:
         return _fail('ghdl', out2)
     run_cmd = ['ghdl', '-r'] + std + [top, '--vcd=wave.vcd']
     if stop_time:
         run_cmd.append('--stop-time=' + stop_time)
-    ok, out3 = _run(run_cmd, workdir)
+    ok, out3 = tools.run(run_cmd)
     # ghdl -r returns non-zero on assertion failure but may still have
     # dumped a usable VCD — only hard-fail when nothing was dumped.
     if not ok and _find_vcd(workdir) is None:
@@ -134,27 +155,25 @@ def _exec_ghdl(src_path, workdir, stop_time):
     return _success(workdir, out1 + out2 + out3)
 
 
-def ExecHDL(filepath, file_id, simulator, stop_time=None):
-    """Entry point called from the celery task.
+def ExecHDL(source, simulator, time_limit, stop_time=None, abort=None):
+    """Entry point called from the job runner.
 
     simulator: 'iverilog' | 'ghdl'
     stop_time: GHDL --stop-time value, e.g. '1000ns' (default 1ms)
+    Returns None if the run was aborted.
     """
-    if not os.path.isfile(filepath):
-        raise IOError(filepath + ' does not exist')
-
-    workdir = os.path.join(settings.MEDIA_ROOT, str(file_id))
-    Path(workdir).mkdir(parents=True, exist_ok=True)
-
-    # Toolchains care about extensions; copy the upload with the right one
-    ext = '.v' if simulator == 'iverilog' else '.vhdl'
-    src_path = os.path.join(workdir, 'design' + ext)
-    shutil.copyfile(filepath, src_path)
-
-    if simulator == 'iverilog':
-        return _exec_iverilog(src_path, workdir)
-    if simulator == 'ghdl':
-        return _exec_ghdl(src_path, workdir,
-                          stop_time or GHDL_DEFAULT_STOP_TIME)
+    # Toolchains care about extensions
+    name = 'design.v' if simulator == 'iverilog' else 'design.vhdl'
+    with sandbox.workspace() as workdir:
+        src_path = sandbox.write_input(workdir, name, source)
+        tools = Toolchain(workdir, time_limit, abort)
+        try:
+            if simulator == 'iverilog':
+                return _exec_iverilog(src_path, tools)
+            if simulator == 'ghdl':
+                return _exec_ghdl(src_path, tools,
+                                  stop_time or GHDL_DEFAULT_STOP_TIME)
+        except Aborted:
+            return None
     return _fail(simulator, 'Unknown simulator "%s". Use "iverilog" or '
                  '"ghdl".' % simulator)

@@ -24,6 +24,7 @@ import HistoryIcon from '@material-ui/icons/History'
 import MuiAlert from '@material-ui/lab/Alert'
 import { makeStyles } from '@material-ui/core/styles'
 import { useSelector, useDispatch } from 'react-redux'
+import { collectPhases } from '../Shared/phase'
 import { setControlLine, setControlBlock, setResultTitle, setResultGraph, setResultText, setNetlist, toggleSimulate } from '../../redux/actions/index'
 import { GenerateNetList, GenerateNodeList, GenerateCompList, ErcCheckNets, Save, renderGalleryXML } from './Helper/ToolbarTools'
 import SimulationScreen from '../Shared/SimulationScreen'
@@ -33,6 +34,7 @@ import ErrorExplainerCard from '../Simulator/ErrorExplainerCard'
 import SimulationHistoryDrawer from '../Simulator/SimulationHistoryDrawer'
 import ChatPanel from '../AIAssistant/ChatPanel'
 import api from '../../utils/Api'
+import pollTask, { requestError, waitingText } from '../../utils/pollTask'
 import { saveSimulationRun } from '../../utils/simulationHistory'
 
 const useStyles = makeStyles((theme) => ({
@@ -102,6 +104,7 @@ export default function SimulationProperties (props) {
   const [needParameters, setNeedParameters] = useState(false)
   const [status, setStatus] = useState('')
   const stats = { loading: 'loading', error: 'error', success: 'success' }
+  const latestRun = React.useRef(0)
   // errorHelp holds the structured error_help object from the backend parser,
   // or null when no structured help is available (backward-compatibility).
   const [errorHelp, setErrorHelp] = useState(null)
@@ -470,9 +473,15 @@ export default function SimulationProperties (props) {
         setTaskId(res.details.task_id)
         simulationResult(getUrl)
       })
-      .catch(function (error) {
-        console.log(error)
-      })
+      .catch(showRequestError)
+  }
+
+  // The run could not be started or its result could not be fetched
+  function showRequestError (error) {
+    console.log(error)
+    handleStatus(stats.error)
+    handleErrMsg(requestError(error))
+    handleErrOpen()
   }
 
   // Upload the nelist
@@ -507,13 +516,20 @@ export default function SimulationProperties (props) {
     let isError = false
     let msg
     let resPending = true // to stop immature opening of simulation screen
-    api
-      .get(url)
-      .then((res) => {
-        if (res.data.state === 'PROGRESS' || res.data.state === 'PENDING') {
-          handleStatus(stats.loading)
-          setTimeout(simulationResult(url), 1000)
-        } else if (Object.prototype.hasOwnProperty.call(res.data.details, 'fail')) {
+    const run = ++latestRun.current
+    pollTask(url, {
+      onPending: (task) => {
+        handleStatus(stats.loading)
+        handleErrMsg(waitingText(task) || '')
+        handleErrOpen()
+      },
+      // Starting another run makes this one irrelevant
+      isCancelled: () => latestRun.current !== run
+    })
+      .then((data) => {
+        if (data === null) return
+        const res = { data }
+        if (res.data.details && Object.prototype.hasOwnProperty.call(res.data.details, 'fail')) {
           resPending = false
           setIsResult(false)
           console.log('failed notif')
@@ -550,7 +566,7 @@ export default function SimulationProperties (props) {
             const data = result.data
             // console.log('DATA SIm', data)
             if (res.data.details.graph === 'true') {
-              const simResultGraph = { labels: [], x_points: [], y_points: [] }
+              const simResultGraph = { labels: [], x_points: [], y_points: [], phases: collectPhases(data) }
               // populate the labels
               for (let i = 0; i < data.length; i++) {
                 simResultGraph.labels[0] = data[i].labels[0]
@@ -609,7 +625,8 @@ export default function SimulationProperties (props) {
           }
         }
       })
-      .then((res) => {
+      .then(() => {
+        if (latestRun.current !== run) return
         if (isError === false && resPending === false) {
           console.log('no error')
           handleStatus(stats.success)
@@ -635,9 +652,7 @@ export default function SimulationProperties (props) {
         }
         handleErrOpen()
       })
-      .catch(function (error) {
-        console.log(error)
-      })
+      .catch(showRequestError)
   }
 
   const startSimulate = (type) => {

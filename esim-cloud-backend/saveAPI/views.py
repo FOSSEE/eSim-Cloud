@@ -9,7 +9,12 @@ from .serializers import ArduinoModelSimulationDataSerializer,\
     StateSaveSerializer, SaveListSerializer, \
     GallerySerializer, PublicStateSaveSerializer
 from .serializers import Base64ImageField
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.fields import UUIDField
+from rest_framework.generics import get_object_or_404
+from rest_framework.permissions import (
+    AllowAny, BasePermission, IsAuthenticated, IsAuthenticatedOrReadOnly,
+    SAFE_METHODS,
+)
 from rest_framework.parsers import FormParser, JSONParser
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -38,89 +43,77 @@ class StateSaveView(APIView):
     THIS WILL ESCAPE DOUBLE QUOTES
     '''
 
-    # Permissions should be validated here
+    # LTI students can submit a fresh circuit without a Django account.
     permission_classes = (AllowAny,)
-    # parser_classes = (FormParser,)
 
     @swagger_auto_schema(request_body=StateSaveSerializer)
     def post(self, request, *args, **kwargs):
-        print("Getting Saved State")
-
         logger.info('Got POST for state save ')
-        esim_libraries = None
-        if request.data.get('esim_libraries'):
-            esim_libraries = json.loads(request.data.get('esim_libraries'))
-        try:
-            queryset = StateSave.objects.get(
-                save_id=request.data.get("save_id", None),
-                branch=request.data.get("branch"),
-                version=request.data.get("version"))
-            serializer = StateSaveSerializer(data=request.data)
-            if serializer.is_valid():
-                img = Base64ImageField(max_length=None, use_url=True)
-                filename, content = img.update(request.data['base64_image'])
-                queryset.data_dump = request.data.get("data_dump")
-                queryset.save()
-                queryset.base64_image.save(filename, content)
-                return Response(data=serializer.data,
-                                status=status.HTTP_200_OK)
-            else:
-                return Response(data=serializer.errors,
-                                status=status.HTTP_400_BAD_REQUEST)
-        except StateSave.DoesNotExist:
-            try:
-                queryset = StateSave.objects.get(
-                    save_id=request.data.get("save_id", None),
-                    data_dump=request.data["data_dump"],
-                    branch=request.data["branch"])
-                serializer = StateSaveSerializer(data=request.data)
-                if serializer.is_valid():
-                    queryset.name = serializer.validated_data["name"]
-                    queryset.description = serializer.validated_data["description"]
-                    queryset.save()
-                    response = StateSaveSerializer(queryset).data
+        data = request.data
+        owner = request.user if request.user.is_authenticated else None
+        save_id = data.get('save_id')
+        project_id = data.get('project_id')
+        if (save_id is not None or project_id) and owner is None:
+            self.permission_denied(request)
+
+        project = None
+        if project_id:
+            project = get_object_or_404(Project, project_id=project_id,
+                                        author=owner)
+
+        # A save_id identifies the entire circuit, across all branches.
+        # Reject unknown, ownerless and mixed-owner IDs before any write.
+        if save_id is not None:
+            save_id = UUIDField().run_validation(save_id)
+            circuit = StateSave.objects.filter(save_id=save_id)
+            owners = circuit.values_list('owner_id', flat=True).distinct()
+            if set(owners) != {owner.pk}:
+                self.permission_denied(request)
+
+            branch = circuit.filter(branch=data.get('branch'), owner=owner)
+            saved = branch.filter(version=data.get('version')).first()
+            duplicate = saved is None
+            if duplicate:
+                saved = branch.filter(data_dump=data.get('data_dump')).first()
+            if saved is not None:
+                serializer = StateSaveSerializer(data=data)
+                serializer.is_valid(raise_exception=True)
+                validated = serializer.validated_data
+                if duplicate:
+                    saved.name = validated.get('name')
+                    saved.description = validated.get('description')
+                else:
+                    saved.data_dump = data['data_dump']
+                    saved.base64_image = validated['base64_image']
+                saved.save()
+                response = StateSaveSerializer(saved).data
+                if duplicate:
                     response['duplicate'] = True
-                    response['owner'] = queryset.owner.username
-                    return Response(response)
-                return Response(serializer.errors,
-                                status=status.HTTP_400_BAD_REQUEST)
-            except StateSave.DoesNotExist:
-                img = Base64ImageField(max_length=None, use_url=True)
-                filename, content = img.update(request.data['base64_image'])
-                try:
-                    project = Project.objects.get(
-                        project_id=request.data.get('project_id', None))
-                    state_save = StateSave(
-                        data_dump=request.data.get('data_dump'),
-                        description=request.data.get('description'),
-                        name=request.data.get('name'),
-                        owner=request.user if request.user.is_authenticated else None,  # noqa
-                        branch=request.data.get('branch'),
-                        version=request.data.get('version'),
-                        project=project,
-                        shared=True,
-                        is_arduino=True if esim_libraries is None else False,
-                    )
-                except:  # noqa
-                    state_save = StateSave(
-                        data_dump=request.data.get('data_dump'),
-                        description=request.data.get('description'),
-                        name=request.data.get('name'),
-                        owner=request.user if request.user.is_authenticated else None,  # noqa
-                        branch=request.data.get('branch'),
-                        version=request.data.get('version'),
-                        is_arduino=True if esim_libraries is None else False,
-                    )
-                if request.data.get('save_id'):
-                    state_save.save_id = request.data.get('save_id')
-                state_save.base64_image.save(filename, content)
-                if esim_libraries:
-                    state_save.esim_libraries.set(esim_libraries)
-                try:
-                    state_save.save()
-                    return Response(StateSaveSerializer(state_save).data)
-                except Exception:
-                    return Response(status=status.HTTP_400_BAD_REQUEST)
+                    response['owner'] = owner.username
+                return Response(response)
+
+        esim_libraries = None
+        if data.get('esim_libraries'):
+            esim_libraries = json.loads(data['esim_libraries'])
+        img = Base64ImageField(max_length=None, use_url=True)
+        filename, content = img.update(data['base64_image'])
+        state_save = StateSave(
+            data_dump=data.get('data_dump'),
+            description=data.get('description'),
+            name=data.get('name'),
+            owner=owner,
+            branch=data.get('branch'),
+            version=data.get('version'),
+            project=project,
+            shared=project is not None,
+            is_arduino=esim_libraries is None,
+        )
+        if save_id is not None:
+            state_save.save_id = save_id
+        state_save.base64_image.save(filename, content)
+        if esim_libraries:
+            state_save.esim_libraries.set(esim_libraries)
+        return Response(StateSaveSerializer(state_save).data)
 
 
 class CopyStateView(APIView):
@@ -136,6 +129,8 @@ class CopyStateView(APIView):
             except StateSave.DoesNotExist:
                 return Response({'error': 'Does not Exist'},
                                 status=status.HTTP_404_NOT_FOUND)
+            if not saved_state.shared and saved_state.owner != request.user:
+                self.permission_denied(request)
             copy_state = StateSave(name=saved_state.name,
                                    description=saved_state.description,
                                    data_dump=saved_state.data_dump,
@@ -158,7 +153,7 @@ class StateFetchUpdateView(APIView):
     THIS WILL ESCAPE DOUBLE QUOTES
 
     """
-    permission_classes = (AllowAny,)
+    permission_classes = (IsAuthenticatedOrReadOnly,)
     parser_classes = (FormParser, JSONParser)
     methods = ['GET']
 
@@ -218,8 +213,7 @@ class StateFetchUpdateView(APIView):
 
             # Verifies owner
             if self.request.user != saved_state.owner:  # noqa
-                return Response({'error': 'not the owner and not shared'},
-                                status=status.HTTP_401_UNAUTHORIZED)
+                self.permission_denied(request)
 
             if not any(k in request.data for k in ['data_dump', 'shared', 'name', 'description', 'pinned', 'base64_image', 'esim_libraries']):
                 return Response({'error': 'not a valid PUT request'},
@@ -291,7 +285,7 @@ class StateShareView(APIView):
     Note: Only authorized user can do this
 
     """
-    permission_classes = (AllowAny,)
+    permission_classes = (IsAuthenticated,)
     methods = ['GET']
 
     @swagger_auto_schema(responses={200: StateSaveSerializer})
@@ -308,8 +302,7 @@ class StateShareView(APIView):
 
             # Verifies owner
             if self.request.user != saved_state.owner:  # noqa
-                return Response({'error': 'Not the owner'},
-                                status=status.HTTP_401_UNAUTHORIZED)
+                self.permission_denied(request)
             try:
                 if sharing == 'on':
                     saved_state.shared = True
@@ -458,21 +451,15 @@ class DeleteBranch(APIView):
     permission_classes = (IsAuthenticated,)
 
     def delete(self, request, save_id, branch):
-        try:
-            queryset = StateSave.objects.filter(
-                save_id=save_id,
-                branch=branch,
-                owner=self.request.user
-            )
-            if queryset[0].project is None or \
-                    queryset[0].project.active_branch != branch:
-                queryset.delete()
-                return Response(data=None, status=status.HTTP_204_NO_CONTENT)
-            else:
-                return Response(data=None, status=status.HTTP_400_BAD_REQUEST)
-        except StateSave.DoesNotExist:
+        queryset = StateSave.objects.filter(
+            save_id=save_id, branch=branch, owner=request.user)
+        if not queryset.exists():
             return Response({"error": "circuit not found"},
                             status=status.HTTP_404_NOT_FOUND)
+        if queryset.filter(project__active_branch=branch).exists():
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        queryset.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class DeleteCircuit(APIView):
@@ -517,6 +504,14 @@ class GalleryView(APIView):
             return Response(status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+class GalleryStaffOrReadOnly(BasePermission):
+    def has_permission(self, request, view):
+        if request.method in SAFE_METHODS:
+            return True
+        return request.user.is_authenticated and request.user.groups.filter(
+            customgroup__is_type_staff=True).exists()
+
+
 class GalleryFetchSaveDeleteView(APIView):
 
     """
@@ -525,9 +520,8 @@ class GalleryFetchSaveDeleteView(APIView):
     THIS WILL ESCAPE DOUBLE QUOTES
 
     """
-    # permission_classes = (AllowAny,)
+    permission_classes = (GalleryStaffOrReadOnly,)
     parser_classes = (FormParser, JSONParser)
-    methods = ['GET']
 
     @swagger_auto_schema(responses={200: GallerySerializer})
     def get(self, request, save_id):
@@ -552,17 +546,6 @@ class GalleryFetchSaveDeleteView(APIView):
     @swagger_auto_schema(responses={200: GallerySerializer})
     def post(self, request, save_id):
 
-        # Checking user roles
-        userRoles = self.request.user.groups.all()
-        staff = False
-        for userRole in userRoles:
-            if (self.request.user and self.request.user.is_authenticated and
-                    userRole.customgroup and
-                    userRole.customgroup.is_type_staff):
-                staff = True
-        if not staff:
-            return Response({'error': 'Not the owner'},
-                            status=status.HTTP_401_UNAUTHORIZED)
         saved_state = Gallery()
         if not (request.data['data_dump'] and request.data['media'] and
                 request.data['save_id']):
@@ -600,29 +583,9 @@ class GalleryFetchSaveDeleteView(APIView):
 
     @swagger_auto_schema(responses={200: GallerySerializer})
     def delete(self, request, save_id):
-        try:
-            # Checking user roles
-            userRoles = self.request.user.groups.all()
-            staff = False
-            for userRole in userRoles:
-                if (self.request.user and self.request.user.is_authenticated
-                    and userRole.customgroup and
-                        userRole.customgroup.is_type_staff):
-                    staff = True
-            if not staff:
-                return Response({'error': 'Not the owner'},
-                                status=status.HTTP_401_UNAUTHORIZED)
-            # Deltes from gallery
-            try:
-                saved_state = Gallery.objects.get(
-                    save_id=save_id)
-            except Gallery.DoesNotExist:
-                return Response({'error': 'Does not Exist'},
-                                status=status.HTTP_404_NOT_FOUND)
-            saved_state.delete()
-            return Response({'done': True})
-        except Exception:
-            return Response(status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        saved_state = get_object_or_404(Gallery, save_id=save_id)
+        saved_state.delete()
+        return Response({'done': True})
 
 
 class ArduinoModelSimulationDataView(APIView):

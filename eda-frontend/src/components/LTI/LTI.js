@@ -133,18 +133,12 @@ export default function LTIConfig () {
     // eslint-disable-next-line
   }, [history, historyId])
 
+  const token = localStorage.getItem('esim_auth_token')
+  const ltiConfig = { headers: token ? { Authorization: `Token ${token}` } : {} }
+
   useEffect(() => {
     var url = queryString.parse(window.location.href.split('lti?')[1])
-    const token = localStorage.getItem('esim_auth_token')
-    const config = {
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    }
-    if (token) {
-      config.headers.Authorization = `Token ${token}`
-    }
-    api.get(`lti/exist/${url.id}`, config).then(res => {
+    api.get(`lti/exist/${url.id}/`, ltiConfig).then(res => {
       setLTIDetails(
         {
           modelSchematic: res.data.model_schematic,
@@ -167,7 +161,7 @@ export default function LTIConfig () {
       }
     }).catch(err => {
       console.log(err)
-      api.get(`save/${url.id}/${url.version}/${url.branch}`, config).then(res => {
+      api.get(`save/${url.id}/${url.version}/${url.branch}`, ltiConfig).then(res => {
         setLTIDetails(
           {
             modelSchematic: res.data,
@@ -189,6 +183,7 @@ export default function LTIConfig () {
     if (token) {
       config.headers.Authorization = `Token ${token}`
     }
+    if (!schematic) return // nothing chosen yet
     api.get(`simulation/history/lti/${url.id}/${schematic.split('-')[0]}/${schematic.split('-')[1]}/${null}`, config).then(res => {
       res.data.map(ele => {
         ele.simulation_time = new Date(ele.simulation_time)
@@ -228,8 +223,7 @@ export default function LTIConfig () {
       scored: ltiDetails.scored,
       sim_params: simParam
     }
-    console.log(body)
-    api.post('lti/build/', body)
+    api.post('lti/build/', body, ltiConfig)
       .then(res => {
         setLTIDetails({
           ...ltiDetails,
@@ -252,7 +246,7 @@ export default function LTIConfig () {
   }
 
   const handleDeleteLTIApp = () => {
-    api.delete(`lti/delete/${ltiDetails.modelSchematic.id}`)
+    api.delete(`lti/delete/${ltiDetails.modelSchematic.id}/`, ltiConfig)
       .then(res => {
         setLTIDetails({
           secretKey: '',
@@ -344,8 +338,7 @@ export default function LTIConfig () {
       id: ltiDetails.id,
       sim_params: simParam
     }
-    console.log(body)
-    api.post('lti/update/', body)
+    api.post('lti/update/', body, ltiConfig)
       .then(res => {
         setLTIDetails({
           ...ltiDetails,

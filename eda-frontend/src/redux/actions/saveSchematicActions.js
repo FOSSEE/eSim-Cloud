@@ -47,7 +47,7 @@ export const saveSchematic = (title, description, xml, base64, newBranch = false
     name: title,
     description: description,
     esim_libraries: JSON.stringify([...libraries]),
-    project_id: project_id
+    project_id: ltiExists ? undefined : project_id
   }
   // Get token from localstorage
   const token = getState().authReducer.token
@@ -206,7 +206,7 @@ export const fetchSchematic = (saveId, version, branch) => (dispatch, getState) 
         dispatch(setSchTitle(res.data.name))
         dispatch(setSchDescription(res.data.description))
         dispatch(setSchXmlData(res.data.data_dump))
-        if (res.data.project_id !== undefined) {
+        if (res.data.project_id) {
           dispatch(fetchProject())
         }
         renderGalleryXML(res.data.data_dump)

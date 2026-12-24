@@ -10,7 +10,9 @@ Production  Environment
 
 * git clone git@github.com:frg-fossee/eSim-Cloud.git && cd eSim-Cloud
 
-* cp .env .env.prod
+* cp -n .env.example .env.prod
+
+* Set ``DJANGO_DEBUG=False``, replace local secrets and set public URLs in ``.env.prod``.
 
 * docker-compose -f docker-compose.prod.yml --env-file .env.prod up --scale django=1 --scale celery=3 -d
 
@@ -23,9 +25,8 @@ Development Environment
 
 * git clone git@github.com:frg-fossee/eSim-Cloud.git && cd eSim-Cloud
 * git checkout develop
-* Configure docker with github packages for pulling pre built images
-* echo $GITHUB_TOKEN | docker login docker.pkg.github.com --username [github_username] --password-stdin
-* /bin/bash first_run.dev.sh
+* Run ``./setup-dev.sh`` to create a missing ``.env`` from ``.env.example``, seed the database and start the stack.
+* For manual Compose commands, first run ``cp -n .env.example .env``. See :doc:`env_variables` for settings.
 
 
 For running only the backend containers

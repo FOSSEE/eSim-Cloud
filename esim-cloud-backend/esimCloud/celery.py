@@ -13,6 +13,14 @@ app.conf.beat_schedule = {
         'task': 'ltiAPI.tasks.sweep_failed_passbacks',
         'schedule': 3600.0,
     },
+    'recover-simulation-jobs': {
+        'task': 'simulationAPI.tasks.recover_jobs',
+        'schedule': 15.0,
+    },
+    'delete-old-simulation-jobs': {
+        'task': 'simulationAPI.tasks.delete_old_jobs',
+        'schedule': 3600.0,
+    },
 }
 
 

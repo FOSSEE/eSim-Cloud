@@ -8,8 +8,7 @@
  *   2. all vertices of one wire are unioned together
  *   3. pins coincident with wire points/segments are unioned
  *   4. wire-to-wire T junctions (vertex on another segment) are unioned
- *   5. sets containing a PWR/GND pin become SPICE node '0';
- *      the rest get incremental names N1, N2, ...
+ *   5. equal power labels join globally. Ground symbols anchor node '0'.
  */
 
 import { coordKey, wireSegments, pinAbsolutePosition, projectOntoSegment } from './geometry'
@@ -68,6 +67,20 @@ function onSegment (p, a, b, eps = 0.5) {
   return projectOntoSegment(p, a, b).d <= eps
 }
 
+// KiCad appends -RESCUE-<sheet> to library names. Preserve internal
+// whitespace and punctuation so distinct rails keep distinct identities.
+// Every ground symbol of KiCad's library (GNDA, GND3, Earth, ...) is the same
+// net: SPICE has one reference node, and a separate ground would float.
+const GROUND = /^(GND|EARTH)/
+
+export function powerNetName (comp) {
+  if (comp.symbol === 'GND') return 'GND'
+  if (comp.symbol !== 'PWR') return null
+  const name = (comp.name || '').trim() || comp.properties?.NAME || ''
+  const rail = name.replace(/-RESCUE-.*$/i, '').trim().toUpperCase()
+  return GROUND.test(rail) ? 'GND' : rail
+}
+
 /**
  * Build the electrical network of a schematic document.
  *
@@ -77,21 +90,31 @@ function onSegment (p, a, b, eps = 0.5) {
  *   nodeOf: (x: number, y: number) => string|null,  // SPICE node name at coord
  *   pinNode: Map<string, string>,      // `${componentId}:${pinNumber}` -> node
  *   wireNode: Map<string, string>,     // wireId -> node
- *   nodeList: Set<string>
+ *   nodeList: Set<string>,
+ *   ground: number,
+ *   groundError: string|null
  * }}
  */
 export function buildNetwork (doc) {
   const dsu = new DSU()
-  const pinKeys = [] // { key, componentId, pinNumber, isPower }
+  const pinKeys = []
   const wireKeysByWire = new Map()
+  const railKeys = new Map()
+  let ground = 0
 
   // 1. pins
   for (const comp of doc.components) {
-    const isPower = comp.symbol === 'PWR' || comp.symbol === 'GND'
+    const rail = powerNetName(comp)
+    const isDevice = rail === null && comp.symbol !== 'FLG'
+    if (rail === 'GND' && comp.pins.length) ground++
     for (const pin of comp.pins) {
       const p = pinAbsolutePosition(comp, pin)
       const key = dsu.add(coordKey(p.x, p.y))
-      pinKeys.push({ key, p, componentId: comp.id, pinNumber: pin.number, isPower })
+      if (rail) {
+        if (railKeys.has(rail)) dsu.union(key, railKeys.get(rail))
+        else railKeys.set(rail, key)
+      }
+      pinKeys.push({ key, p, componentId: comp.id, pinNumber: pin.number, isDevice })
     }
   }
 
@@ -127,16 +150,11 @@ export function buildNetwork (doc) {
     }
   }
 
-  // 5. name the sets: ground roots first, then N1, N2, ...
-  const groundRoots = new Set()
-  for (const pk of pinKeys) {
-    if (pk.isPower) groundRoots.add(dsu.find(pk.key))
-  }
-
+  // 5. Resolve roots after all unions, then number nets in device pin order.
   const rootNames = new Map()
+  if (ground) rootNames.set(dsu.find(railKeys.get('GND')), '0')
   let counter = 0
   const nameOfRoot = (root) => {
-    if (groundRoots.has(root)) return '0'
     let name = rootNames.get(root)
     if (!name) {
       name = 'N' + (++counter)
@@ -148,29 +166,31 @@ export function buildNetwork (doc) {
   const pinNode = new Map()
   const nodeList = new Set()
   for (const pk of pinKeys) {
-    if (pk.isPower) continue
+    if (!pk.isDevice) continue
     const name = nameOfRoot(dsu.find(pk.key))
     pinNode.set(pk.componentId + ':' + pk.pinNumber, name)
     nodeList.add(name)
   }
 
+  // Supply-only nets need wire labels but have no device in the SPICE deck.
+  for (const key of railKeys.values()) nameOfRoot(dsu.find(key))
+
   const wireNode = new Map()
   for (const wire of doc.wires) {
     const root = dsu.find(wireKeysByWire.get(wire.id))
     // Only label wires that reach at least one pin (named nets)
-    if (groundRoots.has(root)) wireNode.set(wire.id, '0')
-    else if (rootNames.has(root)) wireNode.set(wire.id, rootNames.get(root))
+    if (rootNames.has(root)) wireNode.set(wire.id, rootNames.get(root))
   }
 
   const nodeOf = (x, y) => {
     const key = coordKey(x, y)
     if (!dsu.parent.has(key)) return null
-    const root = dsu.find(key)
-    if (groundRoots.has(root)) return '0'
-    return rootNames.get(root) || null
+    return rootNames.get(dsu.find(key)) || null
   }
 
-  return { dsu, nodeOf, pinNode, wireNode, nodeList }
+  // A GND on a wire stub alone cannot reference any of the emitted devices.
+  const groundError = !ground || (nodeList.size && !nodeList.has('0')) ? 'Ground not connected' : null
+  return { dsu, nodeOf, pinNode, wireNode, nodeList, ground, groundError }
 }
 
 /**
@@ -180,29 +200,25 @@ export function checkErc (doc) {
   const network = buildNetwork(doc)
   let vertexCount = 0
   let pinNC = 0
-  let ground = 0
+  const { ground, groundError } = network
 
   const index = wireTouchIndex(doc)
 
   for (const comp of doc.components) {
     vertexCount++
-    if (comp.symbol === 'PWR' || comp.symbol === 'GND') {
-      ground++
-    }
     for (const pin of comp.pins) {
       const p = pinAbsolutePosition(comp, pin)
       if (!index(p)) pinNC++
     }
   }
 
-  const errorCount = pinNC
-  let errorMsg = null
+  const errorCount = pinNC + (groundError ? 1 : 0)
+  let errorMsg = groundError
   if (vertexCount === 0) errorMsg = 'No Component added'
   else if (pinNC !== 0) errorMsg = 'Pins not connected'
-  else if (ground === 0) errorMsg = 'Ground not connected'
 
   return {
-    isValid: vertexCount > 0 && pinNC === 0 && ground > 0 && errorCount === 0,
+    isValid: vertexCount > 0 && errorCount === 0,
     errorCount,
     vertexCount,
     pinNC,
@@ -246,7 +262,7 @@ export function assignPrefixes (components) {
  * Output shape matches the legacy buildNetlistFromGraph.
  *
  * @returns {{models: string, main: string, componentlist: string[], nodelist: Set<string>,
- *            wireNode: Map<string, string>, annotated: Array}}
+ *            wireNode: Map<string, string>, annotated: Array, errorMsg: string|null}}
  */
 export function compileNetlist (doc) {
   const network = buildNetwork(doc)
@@ -288,6 +304,7 @@ export function compileNetlist (doc) {
   }
 
   return {
+    errorMsg: network.groundError,
     models,
     main,
     componentlist,

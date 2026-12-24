@@ -1,13 +1,9 @@
 /* eslint-disable camelcase */
 import * as actions from './actions'
 import api from '../../utils/Api'
-import { renderGalleryXML } from '../../components/SchematicEditor/Helper/ToolbarTools'
-import { setTitle } from './index'
-import { fetchLibrary, removeLibrary } from './schematicEditorActions'
-import { setSchTitle, setSchDescription, setSchXmlData } from './saveSchematicActions'
 
 // Action for Loading Gallery schematics
-export const fetchGallery = () => (dispatch, getState) => {
+export const fetchGallery = () => (dispatch) => {
   const config = {
     headers: {
       'Content-Type': 'application/json'
@@ -16,21 +12,6 @@ export const fetchGallery = () => (dispatch, getState) => {
 
   api.get('save/gallery', config)
     .then((res) => {
-      const data = res.data
-      dispatch({
-        type: actions.FETCH_GALLERY,
-        payload: data
-      })
-      dispatch(setTitle('* ' + data.name))
-      dispatch(setSchTitle(data.name))
-      dispatch(setSchDescription(data.description))
-      dispatch(setSchXmlData(data.data_dump))
-
-      renderGalleryXML(data.data_dump)
-      if (data.esim_libraries.length > 0) {
-        getState().schematicEditorReducer.libraries.forEach(e => dispatch(removeLibrary(e.id)))
-        data.esim_libraries.forEach(e => dispatch(fetchLibrary(e.id)))
-      }
       dispatch({
         type: actions.FETCH_GALLERY,
         payload: res.data

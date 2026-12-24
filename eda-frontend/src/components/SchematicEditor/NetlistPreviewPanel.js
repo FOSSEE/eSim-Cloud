@@ -25,7 +25,6 @@ import AceEditor from 'react-ace'
 import 'brace/theme/monokai'
 import 'brace/theme/github'
 import { useSelector, useDispatch } from 'react-redux'
-import { useHistory } from 'react-router-dom'
 import { setNetlist, toggleSimulate } from '../../redux/actions/index'
 
 import { sanitizeNetlistForExport, buildNetlistFromGraph } from './Helper/NetlistExporter'
@@ -62,7 +61,6 @@ export default function NetlistPreviewPanel ({ gridRef }) {
   const schSave = useSelector(state => state.saveSchematicReducer)
   const netfile = useSelector(state => state.netlistReducer)
   const projectName = schSave.title || 'Untitled_Schematic'
-  const history = useHistory()
   const dispatch = useDispatch()
 
   const templateNetlist = useSelector(state => state.netlistReducer.netlist)
@@ -103,8 +101,8 @@ export default function NetlistPreviewPanel ({ gridRef }) {
       } else {
         try {
           const compNetlist = buildNetlistFromGraph(gridRef.current.graph)
-          if (!compNetlist) {
-            setNetlistText('// Error: ERC check failed. Netlist not generated.')
+          if (compNetlist.errorMsg) {
+            setNetlistText('// Error: ' + compNetlist.errorMsg)
           } else {
             let printToPlotControlBlock = ''
             if (netfile && netfile.controlBlock) {
@@ -145,7 +143,7 @@ export default function NetlistPreviewPanel ({ gridRef }) {
             setSnackOpen(true)
           }
         } catch (e) {
-          setNetlistText('// Error generating netlist:\n// ' + e.message)
+          setNetlistText('// Error: ' + e.message)
         }
       }
       clearTimeout(timer)
@@ -169,8 +167,10 @@ export default function NetlistPreviewPanel ({ gridRef }) {
     })
   }
 
+  const invalidNetlist = !netlistText.trim() || netlistText.startsWith('// Netlist not generated yet') || netlistText.startsWith('// Error:')
+
   const handleDownload = () => {
-    if (!netlistText || netlistText.trim() === '' || netlistText.startsWith('// Netlist not generated yet') || netlistText.startsWith('// Error:')) {
+    if (invalidNetlist) {
       setSnackMessage('Cannot download empty or invalid netlist.')
       setSnackOpen(true)
       return
@@ -248,6 +248,7 @@ export default function NetlistPreviewPanel ({ gridRef }) {
             <Button
               size="small"
               onClick={handleSendToSimulator}
+              disabled={isLoading || invalidNetlist}
               variant="contained"
               color="primary"
             >

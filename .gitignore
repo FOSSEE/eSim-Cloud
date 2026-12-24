@@ -4,6 +4,8 @@ mysql_data/
 venv
 
 *.sqlite3
+.env
+!.env.example
 .env.prod
 mongo_data/
 sample_lib/

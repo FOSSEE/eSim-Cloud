@@ -126,6 +126,9 @@ AUTH_PASSWORD_VALIDATORS = [
 
 # Mail server config
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
+if EMAIL_HOST_USER == 'youremail@gmail.com':
+    # Placeholder from the sample .env file: print mails to the log instead
+    EMAIL_HOST_USER = ""
 if EMAIL_HOST_USER:
     EMAIL_BACKEND = os.environ.get("EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")
 else:
@@ -153,6 +156,7 @@ POST_ACTIVATE_REDIRECT_URL = os.environ.get(
 
 # AI Assistant API Key
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_REQUESTS_PER_MINUTE = int(os.environ.get("GEMINI_REQUESTS_PER_MINUTE", "10"))
 
 DJOSER = {
     'SEND_ACTIVATION_EMAIL': True,
@@ -225,9 +229,35 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_IMPORTS = (
     'simulationAPI.tasks',
-    'simulationAPI.verilog_tasks',
     'arduinoAPI.tasks'
 )
+
+# Simulations get their own workers, so that other tasks cannot block them
+CELERY_TASK_ROUTES = {
+    'simulationAPI.tasks.run_next_job': {'queue': 'simulation'},
+}
+# Take one task at a time instead of reserving tasks others could run now
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+# Do not keep users waiting for a broker that does not answer. Must stay above
+# the one second that idle workers wait for a message.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    'socket_connect_timeout': 2,
+    'socket_timeout': 3,
+}
+
+# Seconds a simulation may run, unless the admin page sets a limit
+SIMULATION_TIME_LIMIT = int(os.environ.get("SIMULATION_TIME_LIMIT", 60))
+# A worker that is silent for this long is presumed dead
+SIMULATION_LEASE_SECONDS = int(os.environ.get("SIMULATION_LEASE_SECONDS", 30))
+# How often a job is started before giving up, when workers die running it
+SIMULATION_MAX_ATTEMPTS = int(os.environ.get("SIMULATION_MAX_ATTEMPTS", 3))
+# Waiting jobs one user may have. Everybody behind one address shares this
+# when not signed in, so it has to fit a whole class.
+SIMULATION_MAX_QUEUED_PER_USER = int(
+    os.environ.get("SIMULATION_MAX_QUEUED_PER_USER", 200))
+SIMULATION_JOB_RETENTION_HOURS = int(
+    os.environ.get("SIMULATION_JOB_RETENTION_HOURS", 24))
+SIMULATION_MAX_SOURCE_BYTES = 2 * 1024 * 1024
 
 LOGGING = {
     'version': 1,

@@ -2,7 +2,7 @@ import logging
 from celery import shared_task
 from pylti.common import post_message, generate_request_xml, \
     LTIPostMessageException
-from .utils import consumers, message_identifier, ArduinoConsumers
+from .utils import consumer_credentials, message_identifier
 from .models import Submission, ArduinoSubmission
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ def send_grade_passback(self, submission_id):
         return
 
     lti_session = submission.ltisession
+    consumer = lti_session.lti_consumer
     submission.passback_attempts += 1
     submission.passback_status = 'pending'
     submission.save()
@@ -59,7 +60,7 @@ def send_grade_passback(self, submission_id):
 
     try:
         success = post_message(
-            consumers(), lti_session.oauth_consumer_key,
+            consumer_credentials(consumer), consumer.consumer_key,
             lti_session.lis_outcome_service_url, xml)
         if not success:
             raise LTIPostMessageException('Post grade failed')
@@ -92,6 +93,7 @@ def send_arduino_grade_passback(self, submission_id):
         return
 
     lti_session = submission.ltisession
+    consumer = lti_session.lti_consumer
     submission.passback_attempts += 1
     submission.passback_status = 'pending'
     submission.save()
@@ -102,7 +104,7 @@ def send_arduino_grade_passback(self, submission_id):
 
     try:
         success = post_message(
-            ArduinoConsumers(), lti_session.oauth_consumer_key,
+            consumer_credentials(consumer), consumer.consumer_key,
             lti_session.lis_outcome_service_url, xml)
         if not success:
             raise LTIPostMessageException('Post grade failed')

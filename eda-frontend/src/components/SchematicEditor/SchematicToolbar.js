@@ -87,6 +87,7 @@ import {
 } from '../../redux/actions/index'
 import CreateProject from '../Project/CreateProject'
 import api from '../../utils/Api'
+import { requestError } from '../../utils/pollTask'
 import { importSCHFile } from './Helper/KiCadFileUtils'
 import { schematicStore } from './Canvas/schematicStore'
 import { generateLTspiceAsc } from './Helper/LtspiceExport'
@@ -179,9 +180,6 @@ export default function SchematicToolbar ({
   const [anchorEl, setAnchorEl] = React.useState(null)
   const [initalSch, setIntialSch] = React.useState('')
   const [modelSch, setModelSch] = React.useState('')
-  const [id, setId] = React.useState('')
-  // eslint-disable-next-line
-  const [scored, setScored] = React.useState(false)
   const [ltiSimHistory, setLtiSimHistory] = React.useState([])
   const [activeSimResult, setActiveSimResult] = React.useState(null)
 
@@ -254,7 +252,9 @@ export default function SchematicToolbar ({
   }
 
   const handleMakePublic = () => {
-    api.patch(`save/share/${currentSaveId}/${currentVersion}/${currentBranch}/`, { shared: true })
+    const token = auth.token || localStorage.getItem('esim_token')
+    const headers = token ? { Authorization: `Token ${token}` } : {}
+    api.patch(`save/share/${currentSaveId}/${currentVersion}/${currentBranch}/`, { shared: true }, { headers })
       .then(() => {
         setMessage('Circuit is now public!')
         setSnacOpen(true)
@@ -298,6 +298,7 @@ export default function SchematicToolbar ({
 
   const handleClickOpen = () => {
     const compNetlist = GenerateNetList()
+    if (!compNetlist) return
     let printToPlotControlBlock = ''
     const ctrlblk = netfile.controlBlock.split('\n')
     for (let line = 0; line < ctrlblk.length; line++) {
@@ -343,41 +344,22 @@ export default function SchematicToolbar ({
     var url = queryString.parse(window.location.href.split('editor')[1])
     setLtiId(url.lti_id)
     setLtiNonce(url.lti_nonce)
-    setLtiUserId(url.lti_user_id)
+    setLtiUserId(url.lti_user_id || null)
     setConsumerKey(url.consumer_key)
-    setId(url.id)
-    // eslint-disable-next-line
-  }, []);
+  }, [])
 
   useEffect(() => {
-    if (ltiId && id) {
+    // Only the owner's schematic menu needs the assignment configuration.
+    if (consumerKey && !ltiNonce && currentSaveId && auth.token) {
       api
-        .get(`lti/exist/${id}`)
+        .get(`lti/exist/${currentSaveId}/`, { headers: { Authorization: `Token ${auth.token}` } })
         .then((res) => {
-          if (res.data.secret_key) {
-            setScored(res.data.scored)
-          }
+          setIntialSch(res.data.initial_schematic)
+          setModelSch(res.data.model_schematic)
         })
         .catch((err) => console.error(err))
     }
-    // eslint-disable-next-line
-  }, [ltiId]);
-
-  useEffect(() => {
-    if (consumerKey) {
-      api
-        .get(`lti/exist/${id}`)
-        .then((res) => {
-          if (res.data.secret_key) {
-            setIntialSch(res.data.initial_schematic)
-            setModelSch(res.data.model_schematic)
-            setScored(res.data.scored)
-          }
-        })
-        .catch((err) => console.error(err))
-    }
-    // eslint-disable-next-line
-  }, [consumerKey]);
+  }, [consumerKey, ltiNonce, currentSaveId, auth.token])
 
   useEffect(() => {
     if (saveId !== null) {
@@ -390,8 +372,9 @@ export default function SchematicToolbar ({
         },
         student_simulation: activeSimResult
       }
+      const headers = auth.token ? { Authorization: `Token ${auth.token}` } : {}
       api
-        .post('lti/submit/', body)
+        .post('lti/submit/', body, { headers })
         .then((res) => {
           setSubmissionDetails(res.data)
           setResults(true)
@@ -401,8 +384,10 @@ export default function SchematicToolbar ({
         .catch((err) => {
           console.error(err)
           setSubmit(true)
-          setSubmitMessage(
-            'There was an error while submitting. Please try again later!'
+          // 409: the server explains why the work cannot be graded yet
+          setSubmitMessage(err.response && err.response.status === 409
+            ? requestError(err)
+            : 'There was an error while submitting. Please try again later!'
           )
         })
     }
@@ -467,8 +452,9 @@ export default function SchematicToolbar ({
     setSnacOpen(false)
   }
 
-  const handleMenuOnClick = (e) => {
-    window.location.href = `/eda/#/editor?id=${e}&consumer_key=${consumerKey}`
+  const handleMenuOnClick = (schematic) => {
+    const query = queryString.stringify({ id: schematic.save_id, version: schematic.version, branch: schematic.branch, consumer_key: consumerKey })
+    window.location.href = `/eda/#/editor?${query}`
     window.location.reload()
   }
 
@@ -622,14 +608,14 @@ export default function SchematicToolbar ({
         downloadImage(v, 'JPG')
       })
     } else if (value === 'SPICE') {
-      // Generate SPICE netlist and download as .cir file (allows partial circuits)
       let compNetlist
       try {
         compNetlist = GenerateNetList()
       } catch (e) {
-        compNetlist = { models: '', main: '' }
+        alert('Failed to generate netlist: ' + e.message)
+        return
       }
-      if (!compNetlist) compNetlist = { models: '', main: '' }
+      if (!compNetlist) return
 
       let printToPlotControlBlock = ''
       const ctrlblk = (netfile && netfile.controlBlock ? netfile.controlBlock : '').split('\n')
@@ -1187,7 +1173,7 @@ export default function SchematicToolbar ({
           message={message}
         />
       )}
-      {ltiId && ltiUserId && ltiNonce && ltiSimHistory && (
+      {ltiId && ltiNonce && ltiSimHistory && (
         <div>
           <FormControl
             size="small"
@@ -1218,7 +1204,7 @@ export default function SchematicToolbar ({
           </FormControl>
         </div>
       )}
-      {((ltiId && ltiUserId && ltiNonce) || consumerKey) &&
+      {ltiId && ltiNonce &&
         activeSimResult && (
         <Tooltip title="Submit">
           <Button
@@ -1420,7 +1406,7 @@ export default function SchematicToolbar ({
       <HelpScreen open={helpOpen} close={handleHelpClose} />
       <span className={classes.pipe}>|</span>
 
-      {consumerKey && (
+      {consumerKey && auth.token && modelSch && initalSch && (
         <>
           <Button
             size="small"
