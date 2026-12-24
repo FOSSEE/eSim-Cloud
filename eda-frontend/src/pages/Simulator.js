@@ -17,7 +17,10 @@ import { sanitizeNetlistForExport } from '../components/SchematicEditor/Helper/N
 import { saveSimulationRun } from '../utils/simulationHistory'
 import textToFile from '../components/Simulator/textToFile'
 import api from '../utils/Api'
+import pollTask, { requestError, waitingText } from '../utils/pollTask'
 import Graph from '../components/Shared/Graph'
+import PhaseGraph from '../components/Shared/PhaseGraph'
+import { collectPhases } from '../components/Shared/phase'
 
 // ── SVG Icons ──
 const IconPlay = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
@@ -203,7 +206,7 @@ export default function Simulator () {
   // ── Auto-scroll console ──
   useEffect(() => {
     if (consoleEndRef.current) {
-      consoleEndRef.current.scrollIntoView({ behavior: 'smooth' })
+      consoleEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }
   }, [consoleLines])
 
@@ -215,7 +218,7 @@ export default function Simulator () {
   // ── Cleanup polling on unmount ──
   useEffect(() => {
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
     }
   }, [])
 
@@ -223,6 +226,16 @@ export default function Simulator () {
   const addConsoleMessage = useCallback((text, type) => {
     setConsoleLines(prev => [...prev, { text, type: type || classifyLine(text), time: getTimestamp() }])
   }, [])
+
+  // Say why nothing happens yet, and only when that changes
+  const showWaiting = () => {
+    let last = null
+    return (task) => {
+      const text = waitingText(task)
+      if (text && text !== last) addConsoleMessage(text, 'info')
+      last = text
+    }
+  }
 
   // ── File Tab Management ──
   const addFile = () => {
@@ -392,116 +405,103 @@ export default function Simulator () {
         pollSimulation(taskId)
       })
       .catch((err) => {
-        addConsoleMessage('[ERROR] Request failed: ' + (err.response ? JSON.stringify(err.response.data) : err.message), 'error')
+        addConsoleMessage('[ERROR] Request failed: ' + requestError(err), 'error')
         setIsRunning(false)
       })
   }
 
-  const pollSimulation = (taskId) => {
-    let attempts = 0
-    const maxAttempts = 120 // 2 minutes max
+  const pollSimulation = async (taskId) => {
+    const run = pollRef.current = {}
+    try {
+      const data = await pollTask('simulation/status/' + taskId, {
+        isCancelled: () => pollRef.current !== run,
+        onPending: showWaiting()
+      })
+      if (data === null) return
+      const details = data.details
 
-    pollRef.current = setInterval(async () => {
-      attempts++
-      if (attempts > maxAttempts) {
-        clearInterval(pollRef.current)
-        addConsoleMessage('[ERROR] Polling timed out after 2 minutes.', 'error')
+      if (details && Object.prototype.hasOwnProperty.call(details, 'fail')) {
+        const msg = String(details.fail).replace("b'", '')
+        msg.split('\\n').join('\n').split('\n').forEach(line => {
+          if (line.trim()) addConsoleMessage(line, 'error')
+        })
+        // Structured error help from the backend parser, when available.
+        if (details.error_help) {
+          if (details.error_help.summary) {
+            addConsoleMessage('[INFO] ' + details.error_help.summary, 'info')
+          }
+          (details.error_help.hints || []).forEach(hint => {
+            addConsoleMessage('    • ' + hint, 'info')
+          })
+        }
+        addConsoleMessage('✗ Simulation failed.', 'error')
+        saveSimulationRun({
+          timestamp: new Date().toISOString(),
+          success: false,
+          simulationType: 'NgSpiceSimulator',
+          result: details,
+          errorHelp: details.error_help || null,
+          netlist: files[activeTab].content
+        })
         setIsRunning(false)
         return
       }
 
-      try {
-        const res = await api.get('simulation/status/' + taskId)
-        const state = res.data.state
-        if (state === 'PROGRESS' || state === 'PENDING') return
-
-        clearInterval(pollRef.current)
-        const details = res.data.details
-
-        if (details && Object.prototype.hasOwnProperty.call(details, 'fail')) {
-          const msg = String(details.fail).replace("b'", '')
-          msg.split('\\n').join('\n').split('\n').forEach(line => {
-            if (line.trim()) addConsoleMessage(line, 'error')
-          })
-          // Structured error help from the backend parser, when available.
-          if (details.error_help) {
-            if (details.error_help.summary) {
-              addConsoleMessage('[INFO] ' + details.error_help.summary, 'info')
-            }
-            (details.error_help.hints || []).forEach(hint => {
-              addConsoleMessage('    • ' + hint, 'info')
-            })
-          }
-          addConsoleMessage('✗ Simulation failed.', 'error')
-          saveSimulationRun({
-            timestamp: new Date().toISOString(),
-            success: false,
-            simulationType: 'NgSpiceSimulator',
-            result: details,
-            errorHelp: details.error_help || null,
-            netlist: files[activeTab].content
-          })
-          setIsRunning(false)
-          return
-        }
-
-        if (!details || !details.data) {
-          addConsoleMessage('[ERROR] Simulation returned no data.', 'error')
-          setIsRunning(false)
-          return
-        }
-
-        if (details.graph === 'true') {
-          // Merge all result datasets into the single { labels, x, y }
-          // shape Shared/Graph expects: labels[0] is the x-axis name.
-          const merged = { labels: [], x: [], y: [] }
-          details.data.forEach((d, i) => {
-            if (i === 0) {
-              merged.labels.push(d.labels[0])
-              merged.x = d.x.map(v => parseFloat(v))
-            }
-            d.labels.slice(1).forEach(l => merged.labels.push(l))
-            d.y.forEach(row => merged.y.push(row.map(v => parseFloat(v))))
-          })
-          setWaveformData(merged)
-          setWaveformVisible(true)
-          addConsoleMessage('Waveform data loaded.', 'success')
-        } else {
-          setWaveformData(null)
-          addConsoleMessage('─── Simulation Output ───', 'info')
-          details.data.forEach(row => {
-            let postfixUnit = ''
-            let label = row[0]
-            if (label.includes('#branch')) {
-              postfixUnit = 'A'
-            } else if (label.includes('transfer_function')) {
-              postfixUnit = ''
-            } else if (label.includes('impedance')) {
-              postfixUnit = 'Ohm'
-            } else {
-              label = `V(${label})`
-              postfixUnit = 'V'
-            }
-            addConsoleMessage(label + ' ' + row[1] + ' ' + parseFloat(row[2]) + ' ' + postfixUnit)
-          })
-        }
-
-        addConsoleMessage('✓ Simulation completed successfully.', 'success')
-        saveSimulationRun({
-          timestamp: new Date().toISOString(),
-          success: true,
-          simulationType: 'NgSpiceSimulator',
-          result: null,
-          errorHelp: null,
-          netlist: files[activeTab].content
-        })
+      if (!details || !details.data) {
+        addConsoleMessage('[ERROR] Simulation returned no data.', 'error')
         setIsRunning(false)
-      } catch (pollErr) {
-        clearInterval(pollRef.current)
-        addConsoleMessage('[ERROR] Polling error: ' + pollErr.message, 'error')
-        setIsRunning(false)
+        return
       }
-    }, 1000)
+
+      if (details.graph === 'true') {
+        // Merge all result datasets into the single { labels, x, y }
+        // shape Shared/Graph expects: labels[0] is the x-axis name.
+        const merged = { labels: [], x: [], y: [], phases: collectPhases(details.data) }
+        details.data.forEach((d, i) => {
+          if (i === 0) {
+            merged.labels.push(d.labels[0])
+            merged.x = d.x.map(v => parseFloat(v))
+          }
+          d.labels.slice(1).forEach(l => merged.labels.push(l))
+          d.y.forEach(row => merged.y.push(row.map(v => parseFloat(v))))
+        })
+        setWaveformData(merged)
+        setWaveformVisible(true)
+        addConsoleMessage('Waveform data loaded.', 'success')
+      } else {
+        setWaveformData(null)
+        addConsoleMessage('─── Simulation Output ───', 'info')
+        details.data.forEach(row => {
+          let postfixUnit = ''
+          let label = row[0]
+          if (label.includes('#branch')) {
+            postfixUnit = 'A'
+          } else if (label.includes('transfer_function')) {
+            postfixUnit = ''
+          } else if (label.includes('impedance')) {
+            postfixUnit = 'Ohm'
+          } else {
+            label = `V(${label})`
+            postfixUnit = 'V'
+          }
+          addConsoleMessage(label + ' ' + row[1] + ' ' + parseFloat(row[2]) + ' ' + postfixUnit)
+        })
+      }
+
+      addConsoleMessage('✓ Simulation completed successfully.', 'success')
+      saveSimulationRun({
+        timestamp: new Date().toISOString(),
+        success: true,
+        simulationType: 'NgSpiceSimulator',
+        result: null,
+        errorHelp: null,
+        netlist: files[activeTab].content
+      })
+      setIsRunning(false)
+    } catch (pollErr) {
+      addConsoleMessage('[ERROR] Polling error: ' + requestError(pollErr), 'error')
+      setIsRunning(false)
+    }
   }
 
   // ── Downloads ──
@@ -736,6 +736,14 @@ export default function Simulator () {
             y={waveformData.y}
             xscale="si"
             yscale="si"
+            precision={5}
+            probeColors={buildProbeColors(waveformData.labels)}
+          />
+          <PhaseGraph
+            labels={waveformData.labels}
+            x={waveformData.x}
+            phases={waveformData.phases}
+            xscale="si"
             precision={5}
             probeColors={buildProbeColors(waveformData.labels)}
           />

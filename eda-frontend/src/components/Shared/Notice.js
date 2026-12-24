@@ -80,7 +80,7 @@ export default function Notice ({ status, msg, open, close }) {
             <div className="error-notice">
               <div className="notice warning">
                 <SpinnerDotted size="25" thickness="100" color="#f0ad4e" />
-                <strong> Loading...</strong>
+                <strong> {msg || 'Loading...'}</strong>
               </div>
             </div>
           </div>

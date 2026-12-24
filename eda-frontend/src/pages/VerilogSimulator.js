@@ -12,6 +12,7 @@ import 'codemirror/addon/selection/active-line'
 import 'codemirror/addon/display/placeholder'
 
 import api from '../utils/Api'
+import pollTask, { requestError, waitingText } from '../utils/pollTask'
 import Graph from '../components/Shared/WaveformGraph'
 
 // ── SVG Icons ──
@@ -202,7 +203,7 @@ export default function VerilogSimulator () {
   // ── Auto-scroll console ──
   useEffect(() => {
     if (consoleEndRef.current) {
-      consoleEndRef.current.scrollIntoView({ behavior: 'smooth' })
+      consoleEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }
   }, [consoleLines])
 
@@ -214,7 +215,7 @@ export default function VerilogSimulator () {
   // ── Cleanup polling on unmount ──
   useEffect(() => {
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
     }
   }, [])
 
@@ -222,6 +223,16 @@ export default function VerilogSimulator () {
   const addConsoleMessage = useCallback((text, type) => {
     setConsoleLines(prev => [...prev, { text, type: type || classifyLine(text), time: getTimestamp() }])
   }, [])
+
+  // Say why nothing happens yet, and only when that changes
+  const showWaiting = () => {
+    let last = null
+    return (task) => {
+      const text = waitingText(task)
+      if (text && text !== last) addConsoleMessage(text, 'info')
+      last = text
+    }
+  }
 
   // ── Error Highlighting ──
   useEffect(() => {
@@ -372,93 +383,80 @@ export default function VerilogSimulator () {
       addConsoleMessage('Task dispatched: ' + taskId, 'system')
 
       // Poll for results
-      let attempts = 0
-      const maxAttempts = 120 // 2 minutes max
+      const run = pollRef.current = {}
+      try {
+        const data = await pollTask('verilog/status/' + taskId, {
+          isCancelled: () => pollRef.current !== run,
+          onPending: showWaiting()
+        })
+        if (data === null) return
 
-      pollRef.current = setInterval(async () => {
-        attempts++
-        if (attempts > maxAttempts) {
-          clearInterval(pollRef.current)
-          addConsoleMessage('[ERROR] Polling timed out after 2 minutes.', 'error')
-          setIsRunning(false)
-          return
-        }
+        if (data.state === 'SUCCESS') {
+          const details = data.details || {}
 
-        try {
-          const statusRes = await api.get('verilog/status/' + taskId)
-          const state = statusRes.data.state
+          // Show compile log
+          if (details.compile_log) {
+            const logErrors = [];
+            // iverilog error format: /absolute/path/filename.v:10: error message
+            const regex = /^([^:]+):(\d+):\s*(.*)/;
 
-          if (state === 'SUCCESS') {
-            clearInterval(pollRef.current)
-            const details = statusRes.data.details || {}
-
-            // Show compile log
-            if (details.compile_log) {
-              const logErrors = [];
-              // iverilog error format: /absolute/path/filename.v:10: error message
-              const regex = /^([^:]+):(\d+):\s*(.*)/;
-
-              details.compile_log.split('\n').forEach(line => {
-                if (line.trim()) addConsoleMessage(line)
+            details.compile_log.split('\n').forEach(line => {
+              if (line.trim()) addConsoleMessage(line)
+              
+              const match = line.match(regex);
+              if (match) {
+                const fullPath = match[1].trim();
+                const filename = fullPath.split('/').pop();
                 
-                const match = line.match(regex);
-                if (match) {
-                  const fullPath = match[1].trim();
-                  const filename = fullPath.split('/').pop();
-                  
-                  logErrors.push({
-                    filename: filename,
-                    line: parseInt(match[2], 10),
-                    message: match[3].trim()
-                  });
-                }
-              })
-              setSyntaxErrors(logErrors);
-            } else {
-              setSyntaxErrors([]);
-            }
-
-            // Show simulation output
-            if (details.sim_output) {
-              addConsoleMessage('─── Simulation Output ───', 'info')
-              details.sim_output.split('\n').forEach(line => {
-                if (line.trim()) addConsoleMessage(line)
-              })
-            }
-
-            // Handle waveform
-            if (details.waveform && details.waveform.graph === 'true') {
-              setWaveformData(details.waveform)
-              addConsoleMessage('Waveform data loaded.', 'success')
-            }
-
-            // Store raw VCD for download
-            if (details.vcd_raw) {
-              window.__verilog_vcd_raw = details.vcd_raw
-            }
-
-            if (details.success) {
-              addConsoleMessage('✓ ' + (mode === 'syntax_check' ? 'Syntax check' : 'Simulation') + ' completed successfully.', 'success')
-            } else {
-              addConsoleMessage('✗ ' + (mode === 'syntax_check' ? 'Syntax check' : 'Simulation') + ' failed.', 'error')
-            }
-
-            setIsRunning(false)
-          } else if (state === 'FAILURE') {
-            clearInterval(pollRef.current)
-            const details = statusRes.data.details || {}
-            addConsoleMessage('[ERROR] Task failed: ' + JSON.stringify(details), 'error')
-            setIsRunning(false)
+                logErrors.push({
+                  filename: filename,
+                  line: parseInt(match[2], 10),
+                  message: match[3].trim()
+                });
+              }
+            })
+            setSyntaxErrors(logErrors);
+          } else {
+            setSyntaxErrors([]);
           }
-          // else PENDING/PROGRESS — keep polling
-        } catch (pollErr) {
-          clearInterval(pollRef.current)
-          addConsoleMessage('[ERROR] Polling error: ' + pollErr.message, 'error')
+
+          // Show simulation output
+          if (details.sim_output) {
+            addConsoleMessage('─── Simulation Output ───', 'info')
+            details.sim_output.split('\n').forEach(line => {
+              if (line.trim()) addConsoleMessage(line)
+            })
+          }
+
+          // Handle waveform
+          if (details.waveform && details.waveform.graph === 'true') {
+            setWaveformData(details.waveform)
+            addConsoleMessage('Waveform data loaded.', 'success')
+          }
+
+          // Store raw VCD for download
+          if (details.vcd_raw) {
+            window.__verilog_vcd_raw = details.vcd_raw
+          }
+
+          if (details.success) {
+            addConsoleMessage('✓ ' + (mode === 'syntax_check' ? 'Syntax check' : 'Simulation') + ' completed successfully.', 'success')
+          } else {
+            addConsoleMessage('✗ ' + (mode === 'syntax_check' ? 'Syntax check' : 'Simulation') + ' failed.', 'error')
+          }
+
+          setIsRunning(false)
+        } else if (data.state === 'FAILURE') {
+          const details = data.details || {}
+          addConsoleMessage(details.compile_log || details.fail || '[ERROR] Task failed: ' + JSON.stringify(details), 'error')
           setIsRunning(false)
         }
-      }, 1000)
+      } catch (pollErr) {
+        addConsoleMessage('[ERROR] Polling error: ' + requestError(pollErr), 'error')
+        setIsRunning(false)
+      }
     } catch (err) {
-      addConsoleMessage('[ERROR] Request failed: ' + (err.response ? JSON.stringify(err.response.data) : err.message), 'error')
+      addConsoleMessage('[ERROR] Request failed: ' + requestError(err), 'error')
       setIsRunning(false)
     }
   }
@@ -784,14 +782,14 @@ export default function VerilogSimulator () {
           <button
             className="verilog-toolbar-btn primary"
             onClick={() => fileInputRef.current && fileInputRef.current.click()}
-            title="Upload local .v or .sv files"
+            title="Upload local .v, .sv or .vhd files"
           >
             <IconUpload /> Upload Files
           </button>
           <input
             type="file"
             multiple
-            accept=".v,.sv,.vh,.txt"
+            accept=".v,.sv,.vh,.vhd,.vhdl,.txt"
             ref={fileInputRef}
             style={{ display: 'none' }}
             onChange={handleFileUpload}

@@ -10,6 +10,9 @@ import {
 import { makeStyles } from '@material-ui/core/styles'
 
 import Graph from '../Shared/Graph'
+import PhaseGraph from '../Shared/PhaseGraph'
+import { collectPhases } from '../Shared/phase'
+import { prefixFor } from '../Shared/units'
 
 const useStyles = makeStyles((theme) => ({
   appBar: {
@@ -69,7 +72,7 @@ export default function CompareGraph ({ expected, given }) {
     let schematic = []
     const data = element.data
     if (element.graph === 'true') {
-      const simResultGraph = { labels: [], x_points: [], y_points: [] }
+      const simResultGraph = { labels: [], x_points: [], y_points: [], phases: collectPhases(data) }
       // populate the labels
       for (let i = 0; i < data.length; i++) {
         simResultGraph.labels[0] = data[i].labels[0]
@@ -171,13 +174,11 @@ export default function CompareGraph ({ expected, given }) {
   }
 
   const setScales = (g, val, idx, scale = null, setScaleFunc = null, data = null) => {
-    let countX, countY
+    let countX
     if (g === 1) {
       countX = decimalCount(Math.min(...data.x_points), Math.max(...data.x_points))
-      countY = decimalCount(Math.min(...data.y_points[0]), Math.max(...data.y_points[0]))
     } else {
       countX = decimalCountNonGraph(val)
-      countY = countX // not required. used only countX for nongraphical output
     }
     if (countX[0] === 'decimal') {
       if (countX[1] > 0 && countX[1] <= 4) {
@@ -280,26 +281,9 @@ export default function CompareGraph ({ expected, given }) {
         }
       }
     }
-    if (countY[0] === 'decimal') {
-      if (countY[1] > 0 && countY[1] <= 4) {
-        setYScale('m')
-      } else if (countY[1] > 4 && countY[1] <= 7) {
-        setYScale('u')
-      } else if (countY[1] > 7 && countY[1] <= 10) {
-        setYScale('n')
-      } else if (countY[1] > 10 && countY[1] <= 12) {
-        setYScale('p')
-      }
-    } else {
-      if (countY[1] > 0 && countY[1] <= 4) {
-        setYScale('si')
-      } else if (countY[1] > 4 && countY[1] <= 7) {
-        setYScale('K')
-      } else if (countY[1] > 7 && countY[1] <= 10) {
-        setYScale('M')
-      } else if (countY[1] > 10) {
-        setYScale('G')
-      }
+    if (g === 1) {
+      // One axis for every signal, so the largest one decides
+      setYScale(prefixFor([].concat(...data.y_points)))
     }
   }
   const handleXScale = (evt) => {
@@ -450,6 +434,13 @@ export default function CompareGraph ({ expected, given }) {
                     yscale={yscale}
                     precision={precision}
                   />
+                  <PhaseGraph
+                    labels={givenResult.labels}
+                    x={givenResult.x_points}
+                    phases={givenResult.phases}
+                    xscale={xscale}
+                    precision={precision}
+                  />
                 </>}
               </Grid>
               <Grid item xs={12} sm={12}>
@@ -460,6 +451,13 @@ export default function CompareGraph ({ expected, given }) {
                     y={expectedResult.y_points}
                     xscale={xscale}
                     yscale={yscale}
+                    precision={precision}
+                  />
+                  <PhaseGraph
+                    labels={expectedResult.labels}
+                    x={expectedResult.x_points}
+                    phases={expectedResult.phases}
+                    xscale={xscale}
                     precision={precision}
                   />
                 </>}
