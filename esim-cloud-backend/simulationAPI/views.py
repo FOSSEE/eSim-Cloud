@@ -1,25 +1,20 @@
 from simulationAPI.serializers import TaskSerializer, \
     simulationSerializer, simulationSaveSerializer
-from simulationAPI.tasks import process_task, process_hdl_task
+from simulationAPI import jobs
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from django.conf import settings
-from rest_framework.exceptions import ValidationError
-from celery.result import AsyncResult
+from rest_framework.exceptions import Throttled, ValidationError
+from rest_framework.generics import get_object_or_404
+from django.db import transaction
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 from saveAPI.models import StateSave
-import uuid
-from .models import runtimeStat, Limit, simulation
+from .models import Limit, SimulationJob, Task, simulation
 from ltiAPI.models import ltiSession
-import celery.signals
-from celery import current_task
-import time
-import math
-import os
 import re
 import logging
 
@@ -47,45 +42,108 @@ SIM_HISTORY_RESPONSE = openapi.Response(
 )
 
 
-def saveNetlistDB(task_id, filepath, request,
-                  default_sim_type="NgSpiceSimulator"):
-    current_dir = settings.FILE_STORAGE_ROOT
-    filepath = filepath.split('/')[-1]
-    os.chdir(current_dir)
-    f = open(filepath, "r")
-    temp = f.read()
+def submitter(request):
+    """Whose turn a job counts against when workers share out their time."""
     if request.user.is_authenticated:
-        owner = request.user.id
-    else:
-        owner = None
-    if request.data.get('simulationType', None):
-        simulation_type = request.data['simulationType']
-    else:
-        simulation_type = default_sim_type
-    if request.data.get('save_id', None):
-        if 'gallery' in request.data.get('save_id'):
-            save_id = None
-        else:
-            save_id = StateSave.objects.get(
-                save_id=request.data['save_id'],
-                version=request.data['version'],
-                branch=request.data['branch']).id
-    else:
-        save_id = None
+        return 'user:%s' % request.user.pk
+    # nginx sets X-Real-IP and overwrites whatever the client sent
+    address = request.META.get('HTTP_X_REAL_IP') or \
+        request.META.get('REMOTE_ADDR', '')
+    return ('ip:%s' % address)[:100]
+
+
+def time_limit():
+    """Seconds one job may run. The admin page can override the default."""
+    limit = Limit.objects.first()
+    if limit and limit.timeLimit > 0:
+        return limit.timeLimit
+    return settings.SIMULATION_TIME_LIMIT
+
+
+def uploaded_source(request):
+    upload = request.FILES.get('file')
+    if upload is None:
+        raise ValidationError({'file': ['No file was submitted.']})
+    if upload.size > settings.SIMULATION_MAX_SOURCE_BYTES:
+        raise ValidationError({'file': ['The file is too large.']})
+    source = upload.read().decode('utf-8', errors='replace')
+    if '\0' in source:
+        raise ValidationError({'file': ['The file is not a text file.']})
+    return source
+
+
+def queue_job(request, kind, payload, task_id=None):
+    try:
+        return jobs.submit(kind, payload, submitter(request), time_limit(),
+                           task_id=task_id)
+    except jobs.QueueFull:
+        raise Throttled(detail='You have too many simulations waiting. '
+                               'Try again when some of them have finished.')
+
+
+def submit_upload(request, kind, payload, default_sim_type):
+    """Record the run in the user's history and queue it, or do neither."""
+    data = request.data
+    schematic = None
+    save_id = data.get('save_id')
+    if save_id and 'gallery' not in save_id:
+        schematic = get_object_or_404(
+            StateSave, save_id=save_id, version=data.get('version'),
+            branch=data.get('branch'))
     lti_session = None
-    if request.data.get('lti_id', None):
-        lti_session = ltiSession.objects.get(id=request.data['lti_id'])
-    serialized = simulationSaveSerializer(
-        data={"task": task_id, "netlist": temp, "owner": owner,
-              "simulation_type": simulation_type, "schematic": save_id})
-    if serialized.is_valid(raise_exception=True):
-        serialized.save()
+    if data.get('lti_id'):
+        lti_session = get_object_or_404(ltiSession, id=data['lti_id'])
+
+    with transaction.atomic():
+        task = Task.objects.create()
+        serialized = simulationSaveSerializer(data={
+            'task': task.task_id, 'netlist': payload['source'],
+            'owner': request.user.id,
+            'simulation_type': data.get('simulationType') or default_sim_type,
+            'schematic': schematic.id if schematic else None})
+        serialized.is_valid(raise_exception=True)
+        record = serialized.save()
         if lti_session:
-            lti_session.simulations.add(
-                simulation.objects.get(id=serialized.data['id']))
-        return
+            lti_session.simulations.add(record)
+        queue_job(request, kind, payload, task_id=task.task_id)
+    return Response({'state': 'PENDING', 'details': TaskSerializer(task).data})
+
+
+# Clients were written against Celery's state names
+CLIENT_STATES = {
+    SimulationJob.QUEUED: 'PENDING',
+    SimulationJob.RUNNING: 'PROGRESS',
+    SimulationJob.SUCCEEDED: 'SUCCESS',
+    SimulationJob.FAILED: 'FAILURE',
+}
+
+
+def job_status(task_id):
+    """Status response for one job. Never changes a finished job."""
+    job = SimulationJob.objects.filter(task_id=task_id).first()
+    if job is None:
+        # Finished long ago, or run before jobs were stored
+        result = simulation.objects.filter(
+            task_id=task_id).values_list('result', flat=True).first()
+        if result is None:
+            return Response(
+                {'state': 'FAILURE', 'details': jobs.failure_result(
+                    None, 'This simulation is unknown or has expired.')},
+                status=status.HTTP_404_NOT_FOUND)
+        return Response({'state': 'SUCCESS', 'details': result})
+
+    details = None
+    if job.state == SimulationJob.RUNNING:
+        jobs.recover_if_stuck(job)
+        details = {'current_process': 'Running the simulation'}
+    elif job.state == SimulationJob.QUEUED:
+        details = {'jobs_ahead': jobs.jobs_ahead(job)}
     else:
-        return Response(serialized.errors)
+        details = job.result
+        if details is None:
+            details = simulation.objects.filter(
+                task_id=task_id).values_list('result', flat=True).first()
+    return Response({'state': CLIENT_STATES[job.state], 'details': details})
 
 
 class NetlistUploader(APIView):
@@ -138,41 +196,10 @@ class NetlistUploader(APIView):
             400: 'Invalid upload (missing/oversized file)',
         })
     def post(self, request, *args, **kwargs):
-        logger.info('Got POST for netlist upload: ')
-        logger.info(request.data)
-        serializer = TaskSerializer(data=request.data, context={'view': self})
-
-        limits = Limit.objects.all()
-        TIME_LIMIT = 0
-        if limits.exists():
-            TIME_LIMIT = Limit.objects.all()[0].timeLimit
-        # if timeLimit.objects.count() != 0:
-        #     TIME_LIMIT = timeLimit.objects.all()[0]
-        #     print('NOT NONE')
-        # else:
-        #     print('NONE')
-        if serializer.is_valid():
-            serializer.save()
-            saveNetlistDB(
-                serializer.data['task_id'], serializer.data['file'][0]['file'],
-                request)
-            task_id = serializer.data['task_id']
-            if(TIME_LIMIT == 0):
-                celery_task = process_task.apply_async(
-                    kwargs={'task_id': str(task_id)}, task_id=str(task_id)
-                )
-            else:
-                celery_task = process_task.apply_async(
-                    kwargs={'task_id': str(task_id)}, task_id=str(task_id),
-                    soft_time_limit=TIME_LIMIT)
-
-            response_data = {
-                'state': celery_task.state,
-                'details': serializer.data,
-            }
-            return Response(response_data)
-
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        logger.info('Got POST for netlist upload')
+        return submit_upload(
+            request, SimulationJob.SPICE,
+            {'source': uploaded_source(request)}, 'NgSpiceSimulator')
 
 
 class HDLUploader(APIView):
@@ -237,36 +264,12 @@ class HDLUploader(APIView):
                 {'error': 'stop_time must look like "1000ns"'},
                 status=status.HTTP_400_BAD_REQUEST)
 
-        serializer = TaskSerializer(data=request.data,
-                                    context={'view': self})
-        limits = Limit.objects.all()
-        TIME_LIMIT = limits[0].timeLimit if limits.exists() else 0
-        if serializer.is_valid():
-            serializer.save()
-            saveNetlistDB(
-                serializer.data['task_id'],
-                serializer.data['file'][0]['file'], request,
-                default_sim_type=('IcarusVerilogSimulator'
-                                  if simulator == 'iverilog'
-                                  else 'GhdlSimulator'))
-            task_id = serializer.data['task_id']
-            task_kwargs = {'task_id': str(task_id),
-                           'simulator': simulator,
-                           'stop_time': stop_time}
-            if TIME_LIMIT == 0:
-                celery_task = process_hdl_task.apply_async(
-                    kwargs=task_kwargs, task_id=str(task_id))
-            else:
-                celery_task = process_hdl_task.apply_async(
-                    kwargs=task_kwargs, task_id=str(task_id),
-                    soft_time_limit=TIME_LIMIT)
-
-            return Response({
-                'state': celery_task.state,
-                'details': serializer.data,
-            })
-
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return submit_upload(
+            request, SimulationJob.HDL,
+            {'source': uploaded_source(request), 'simulator': simulator,
+             'stop_time': stop_time},
+            'IcarusVerilogSimulator' if simulator == 'iverilog'
+            else 'GhdlSimulator')
 
 
 class CeleryResultView(APIView):
@@ -294,22 +297,7 @@ class CeleryResultView(APIView):
             400: 'Invalid uuid format',
         })
     def get(self, request, task_id):
-
-        if isinstance(task_id, uuid.UUID):
-            celery_result = AsyncResult(str(task_id))
-            response_data = {
-                'state': celery_result.state,
-                'details': celery_result.info
-            }
-            try:
-                Output = simulation.objects.get(task__task_id=task_id)
-                Output.result = celery_result.info
-                Output.save()
-            except simulation.DoesNotExist:
-                pass
-            return Response(response_data)
-        else:
-            raise ValidationError('Invalid uuid format')
+        return job_status(task_id)
 
 
 class SimulationResults(APIView):
@@ -398,17 +386,3 @@ class GetLTISimResults(APIView):
             return Response(serialized.data, status=status.HTTP_200_OK)
         except ltiSession.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
-
-
-@ celery.signals.task_prerun.connect
-def statsd_task_prerun(task_id, **kwargs):
-    current_task.start_time = time.time()
-
-
-@ celery.signals.task_postrun.connect
-def statsd_task_postrun(task_id, **kwargs):
-    runtime = time.time() - current_task.start_time
-    runtime = math.ceil(runtime)
-    statObj, created = runtimeStat.objects.get_or_create(exec_time=runtime)
-    statObj.qty += 1
-    statObj.save()

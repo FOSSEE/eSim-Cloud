@@ -3,7 +3,7 @@
 
 
 ### Configurable Environment Variables for docker container
-Environment variables can be found in the .env file, detailed description for each environment variable is provided in readthedocs documentation
+From the repository root, run `./setup-dev.sh` or copy [the template](../.env.example) to `.env` before using Compose. See the [environment guide](../docs/docker/env_variables.rst).
 
 ### Custom Management Commands:
 * ```python manage.py seed_libs --location kicad-symbols``` can be used to convert ```.lib``` files to SVGs and seed their details to the database for libAPI endpoints.

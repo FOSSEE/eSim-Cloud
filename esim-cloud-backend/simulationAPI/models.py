@@ -5,6 +5,7 @@ from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.contrib.auth import get_user_model
 import uuid
+from django.utils import timezone
 from saveAPI.models import StateSave
 
 
@@ -72,3 +73,42 @@ class simulation(models.Model):
         to=get_user_model(), null=True, on_delete=models.CASCADE)
     netlist = models.TextField()
     result = JSONField(null=True, blank=True)
+
+
+class SimulationJob(models.Model):
+    """
+    One simulation request and its place in the queue.
+
+    This row is the only authority on a job. Broker messages just wake a
+    worker up, so losing or repeating one is harmless. See jobs.py.
+    """
+    QUEUED, RUNNING = 'QUEUED', 'RUNNING'
+    SUCCEEDED, FAILED = 'SUCCEEDED', 'FAILED'
+    STATES = [(state, state.title())
+              for state in (QUEUED, RUNNING, SUCCEEDED, FAILED)]
+    SPICE, HDL, VERILOG = 'spice', 'hdl', 'verilog'
+    KINDS = [(kind, kind) for kind in (SPICE, HDL, VERILOG)]
+
+    task_id = models.UUIDField(primary_key=True, default=uuid.uuid4,
+                               editable=False)
+    kind = models.CharField(max_length=10, choices=KINDS)
+    payload = JSONField()
+    # Whose turn this counts against, e.g. "user:12" or "ip:10.0.0.7"
+    submitter = models.CharField(max_length=100)
+    time_limit = models.PositiveIntegerField()
+    state = models.CharField(max_length=10, choices=STATES, default=QUEUED)
+    # Goes up with every claim. A worker may only write with the number it
+    # was given, so a worker presumed dead cannot overwrite its successor.
+    attempt = models.PositiveIntegerField(default=0)
+    lease_expires = models.DateTimeField(null=True)
+    created = models.DateTimeField(default=timezone.now)
+    started = models.DateTimeField(null=True)
+    finished = models.DateTimeField(null=True)
+    # Null when the result is stored on the user's simulation record
+    result = JSONField(null=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['state', 'created'],
+                         name='simjob_state_created'),
+        ]

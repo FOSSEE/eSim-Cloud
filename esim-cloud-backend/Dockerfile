@@ -87,7 +87,7 @@ RUN arduino-cli core update-index \
     && arduino-cli lib install Stepper \
     && arduino-cli lib install LiquidCrystal \
     && cd /root/.arduino15/ \
-    && find / -name platform.txt -exec sed -i "s/^compiler.path=.*$/compiler.path=/g" {} \; \
+    && find /root/.arduino15 -name platform.txt -exec sed -i "s/^compiler.path=.*$/compiler.path=/g" {} \; \
     && find . -name ctags -exec ln -nsf /usr/bin/ctags {} \;
 
 
@@ -100,7 +100,8 @@ RUN apk add --no-cache mariadb-connector-c-dev ;\
     apk --no-cache --update add build-base ;\
     apk add --no-cache --virtual .build-deps gcc python3-dev musl-dev mariadb-dev\
     && pip install --upgrade pip\
-    && pip install --trusted-host pypi.python.org -r requirements.txt \
+    && echo 'cython<3' > /tmp/build-constraints.txt \
+    && PIP_CONSTRAINT=/tmp/build-constraints.txt pip install --trusted-host pypi.python.org -r requirements.txt \
     && apk del .build-deps
 
 # Icarus Verilog built in stage 1 against this exact alpine version.
@@ -113,3 +114,9 @@ COPY --from=nvc-builder /opt/nvc /opt/nvc
 RUN apk add --no-cache elfutils libelf libffi zstd-libs xz-libs libbz2 \
         fts libgcc \
     && ln -sf /opt/nvc/bin/nvc /usr/local/bin/nvc
+
+# Process 1 has to collect simulators whose worker process was killed, which
+# Celery does not. Compose's "init: true" fails on Podman here: the run_vol
+# volume hides the program that Podman puts in /run.
+RUN apk add --no-cache tini
+ENTRYPOINT ["/sbin/tini", "--"]

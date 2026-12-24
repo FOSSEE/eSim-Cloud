@@ -1,15 +1,37 @@
-from django.utils import tree
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 from .models import ArduinoLTISession, ArduinoLTISimData, \
     ArduinoSubmission, lticonsumer, ltiSession, Submission, \
     ArduinLTIConsumer
+from saveAPI.models import ArduinoModelSimulationData
 from saveAPI.serializers import SaveListSerializer
 from django.contrib.auth import get_user_model
 from simulationAPI.serializers import simulationSerializer
 from saveAPI.serializers import ArduinoModelSimulationDataSerializer
 
 
-class consumerSerializer(serializers.ModelSerializer):
+class OwnedConsumerSerializer(serializers.ModelSerializer):
+    secret_key = serializers.CharField(max_length=50, write_only=True)
+
+    def validate(self, attrs):
+        user = self.context['request'].user
+        initial = attrs.get('initial_schematic')
+        if initial is None:
+            raise serializers.ValidationError("Initial schematic is required")
+        if (attrs['model_schematic'].owner_id != user.pk or
+                initial.owner_id != user.pk):
+            raise PermissionDenied()
+        test_case = attrs.get('test_case')
+        if test_case:
+            owner_id = (test_case.save_id.owner_id
+                        if isinstance(test_case, ArduinoModelSimulationData)
+                        else test_case.owner_id)
+            if owner_id != user.pk:
+                raise PermissionDenied()
+        return attrs
+
+
+class consumerSerializer(OwnedConsumerSerializer):
     sim_params = serializers.ListField(
         child=serializers.CharField(max_length=50)
     )
@@ -25,7 +47,7 @@ class consumerSerializer(serializers.ModelSerializer):
         return consumer
 
 
-class ArduinoConsumerSerializer(serializers.ModelSerializer):
+class ArduinoConsumerSerializer(OwnedConsumerSerializer):
 
     class Meta:
         model = ArduinLTIConsumer
@@ -43,9 +65,8 @@ class consumerSubmissionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = lticonsumer
-        fields = ['consumer_key', 'secret_key', 'model_schematic',
-                  'score', 'initial_schematic', 'test_case', 'scored',
-                  'id', 'sim_params']
+        fields = ['model_schematic', 'score', 'initial_schematic',
+                  'test_case', 'scored', 'id', 'sim_params']
 
     def create(self, validated_data):
         pass
@@ -56,9 +77,8 @@ class consumerArduinoSubmissionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ArduinLTIConsumer
-        fields = ['consumer_key', 'secret_key', 'model_schematic',
-                  'score', 'initial_schematic', 'test_case', 'scored',
-                  'id', 'view_code', 'con_weightage']
+        fields = ['model_schematic', 'score', 'initial_schematic',
+                  'test_case', 'scored', 'id', 'view_code', 'con_weightage']
 
     def create(self, validated_data):
         pass
@@ -113,13 +133,13 @@ class ArduinoSessionSerializer(serializers.ModelSerializer):
 class GetSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = ltiSession
-        fields = "__all__"
+        fields = ["id", "user_id", "lis_outcome_service_url"]
 
 
 class GetArduinoSessionSerializer(serializers.ModelSerializer):
     class Meta:
         model = ArduinoLTISession
-        fields = "__all__"
+        fields = ["id", "user_id", "lis_outcome_service_url"]
 
 
 class GetSubmissionUserSerializer(serializers.ModelSerializer):

@@ -243,9 +243,6 @@ class CustomUserCreateView(generics.GenericAPIView):
             "email": email,
             "id": pending_user.id
         }
-        if (getattr(settings, 'EMAIL_HOST_USER', '') == 'youremail@gmail.com' and
-                getattr(settings, 'EMAIL_HOST_PASSWORD', '') == 'yourpassword'):
-            response_data["otp"] = token
 
         return Response(response_data, status=status.HTTP_201_CREATED)
 
