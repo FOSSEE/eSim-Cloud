@@ -70,20 +70,25 @@ Users drag and drop Arduino boards and peripherals (LED, motor, push button, ...
 
 ## Quick Start
 
-One-time setup (all platforms need [Docker](https://docs.docker.com/desktop/); Windows additionally needs WSL — run `wsl --install` in an admin PowerShell, restart, then use the Ubuntu app as your terminal, **not** PowerShell):
+Install Docker with Compose, or Podman with podman-compose. On Windows, run these commands inside WSL.
+The first build and database seed can take 40 minutes.
 
 ```bash
-git clone https://github.com/<yourGitHubUserName>/eSim-Cloud.git   # fork first, all branches
+git clone -b develop https://github.com/frg-fossee/eSim-Cloud.git
 cd eSim-Cloud
-git checkout develop
-/bin/bash first_run.dev.sh        # builds all images, seeds DB — ~40 min on first run
+./setup-dev.sh
 ```
 
-Start the development stack:
+Both `setup-dev.sh` and the legacy `first_run.dev.sh` create a missing `.env` from
+[.env.example](.env.example), generate local secrets and start the stack.
+They keep existing settings and data. For manual setup, copy the template with
+`cp -n .env.example .env` before running Compose. Keep both environment files private.
+Signup codes appear in `./setup-dev.sh --logs django` until you configure SMTP.
 
-```bash
-docker-compose -f docker-compose.dev.yml --env-file .env up
-```
+Use `./setup-dev.sh --port 8080` for unprivileged HTTP. Rootless Podman on port 80
+may prompt for sudo to persist a system-wide port setting. For a second stack,
+use a separate checkout and change the project name, image tag and all four
+ports as described in [Environment variables](docs/docker/env_variables.rst).
 
 Then open:
 
@@ -127,7 +132,8 @@ docker exec -it <django-container> python3 manage.py set_admin_password --clear 
 Production stack:
 
 ```bash
-cp .env .env.prod                 # first time only, then edit secrets
+cp -n .env.example .env.prod
+# Before starting, set DJANGO_DEBUG=False, replace local secrets and configure public URLs.
 docker-compose -f docker-compose.prod.yml --env-file .env.prod up
 ```
 
@@ -151,23 +157,25 @@ graph LR
     N -->|/eda| E[eda-frontend React :3000]
     N -->|/arduino| A[ArduinoFrontend Angular :4200]
     N -->|/api/*| D[Django + DRF :8000]
-    D -->|queue task| R[(Redis :6379)]
-    R -->|deliver task| C[Celery worker]
+    D -->|wake a worker| R[(Redis :6379)]
+    R -->|wake-up| C[Celery worker]
     C -->|runs| S[ngspice / iverilog / nvc / ghdl / avr-gcc]
-    C -->|result| R
-    D -->|poll result| R
-    D --> P[(PostgreSQL 18)]
-    C --> P
+    D -->|store job, poll result| P[(PostgreSQL 18)]
+    C -->|claim job, store result| P
 ```
 
-The single most important design decision to understand: **the Django request/response cycle never runs a simulation.** Simulations and compilations are CPU-heavy and can hang (ngspice can even segfault on a bad netlist), so they are pushed to Celery workers via Redis. Every "run something" endpoint returns a `task_id` immediately, and the client polls a status endpoint until the Celery state reaches `SUCCESS` or `FAILURE`. This keeps the web tier responsive and lets operators scale workers independently (`--scale celery=3`).
+The single most important design decision to understand: **the Django request/response cycle never runs a simulation.** Simulations and compilations are CPU-heavy and can hang (ngspice can even segfault on a bad netlist), so Celery workers run them. Every "run something" endpoint returns a `task_id` immediately, and the client polls a status endpoint until the state reaches `SUCCESS` or `FAILURE`. This keeps the web tier responsive and lets operators scale workers independently (`--scale celery=3`).
+
+**Simulation jobs live in PostgreSQL, not in Redis.** A Redis message only wakes a worker, which then claims the next job from the `SimulationJob` table, taking turns between users. The worker renews a lease while it runs. If it dies, the job is queued again after `SIMULATION_LEASE_SECONDS` (30), up to `SIMULATION_MAX_ATTEMPTS` (3) starts. The protocol is described in `simulationAPI/jobs.py`. Each simulator runs as its own unprivileged user with limits on time, memory, file size and processes (`simulationAPI/helpers/sandbox.py`). A run may take `SIMULATION_TIME_LIMIT` (60) seconds unless the admin page sets another limit.
 
 | Container | Image / source | Role |
 |-----------|---------------|------|
 | `nginx` | `nginx` + `Nginx/dev.conf.d` | Reverse proxy: routes `/api` → Django, `/eda` → React, `/arduino` → Angular; serves static files, uploaded schematics and KiCad symbol SVGs |
 | `django` | `esim-cloud-backend/` | REST API (Django + Django REST Framework), auth, persistence |
-| `celery` | same image as django | Executes simulation/compilation tasks; has ngspice, iverilog, nvc, ghdl, avr toolchain installed |
-| `redis` | `redis` | Celery broker **and** result backend |
+| `celery` | same image as django | Runs simulations (`simulation` queue). In development it also runs all other tasks; has ngspice, iverilog, nvc, ghdl, avr toolchain installed |
+| `celery-tasks` | same image as django | Production only. Arduino builds, grade sync and job recovery (`celery` queue) |
+| `celery-beat` | same image as django | Starts periodic tasks, including job recovery |
+| `redis` | `redis` | Celery broker, and result backend for Arduino builds |
 | `db` | `postgres:18` | All persistent data |
 | `eda-frontend` | `eda-frontend/` | React SPA — schematic editor, SPICE & HDL IDEs, dashboard, gallery |
 | `arduino-frontend` | `ArduinoFrontend/` | Angular SPA — Arduino designer + in-browser AVR8js simulator |
@@ -335,7 +343,8 @@ eSim-Cloud/
 ├── Nginx/                     # reverse-proxy configs (dev/prod) + landing page
 ├── docker-compose.dev.yml     # dev stack (hot reload, exposed ports)
 ├── docker-compose.prod.yml    # prod stack
-├── first_run.dev.sh           # one-time bootstrap
+├── setup-dev.sh               # bootstrap and start the development stack
+├── first_run.dev.sh           # legacy entry point for setup-dev.sh
 ├── docs/                      # Sphinx docs (readthedocs)
 └── Examples/, demo/           # sample circuits, demo GIFs
 ```
@@ -374,8 +383,8 @@ Source directories are volume-mounted into the containers, so backend edits auto
 
 Handy notes:
 
-- Port 80 busy? `sudo kill -9 $(sudo lsof -t -i:80)`
-- Environment/secrets live in `.env` (dev) / `.env.prod` (prod) — DB credentials, OAuth keys, `GEMINI_API_KEY`, SMTP settings. See [CONFIG.md](CONFIG.md).
+- If port 80 is busy, run `./setup-dev.sh --port 8080`.
+- Environment/secrets live in `.env` (dev) / `.env.prod` (prod) — DB credentials, OAuth keys, `GEMINI_API_KEY`, SMTP settings. See [the environment guide](docs/docker/env_variables.rst).
 - CI (GitHub Actions) runs Django tests, React/Angular builds and ESLint on every PR — run them locally first.
 - Long-form docs live on [esim-cloud.readthedocs.io](https://esim-cloud.readthedocs.io/).
 

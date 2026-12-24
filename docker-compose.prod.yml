@@ -61,8 +61,6 @@ services:
         - celery
     env_file:
       - .env.prod
-    environment:
-      - DJANGO_DEBUG=True
     links:
       - "redis:redis"
       - "db:db"
@@ -71,14 +69,9 @@ services:
   celery:
     image: "docker.pkg.github.com/frg-fossee/esim-cloud/celery:master"
     build: ./esim-cloud-backend/
-    command: "celery -A esimCloud.celery worker -l info --concurrency=${CELERY_WORKERS}"
-    links:
-        - "redis:redis_cache"
-        - "db:postgres"
+    command: "celery -A esimCloud.celery worker -Q simulation -l info --concurrency=${CELERY_WORKERS}"
     env_file:
           - .env.prod
-    environment:
-          - DJANGO_DEBUG=True
     volumes:
       - ./esim-cloud-backend:/code
       - run_vol:/var/run
@@ -93,6 +86,23 @@ services:
 
     deploy:
       replicas: 3
+
+  # Everything that is not a simulation: Arduino builds, grade sync, and the
+  # recovery of simulation jobs whose worker died.
+  celery-tasks:
+    image: "docker.pkg.github.com/frg-fossee/esim-cloud/celery:master"
+    build: ./esim-cloud-backend/
+    command: "celery -A esimCloud.celery worker -Q celery -l info --concurrency=2"
+    env_file:
+      - .env.prod
+    volumes:
+      - ./esim-cloud-backend:/code
+      - run_vol:/var/run
+      - cache_vol:/var/cache
+      - tmp_vol:/tmp
+    depends_on:
+      - redis
+      - db
 
   celery-beat:
     image: "docker.pkg.github.com/frg-fossee/esim-cloud/celery:master"
