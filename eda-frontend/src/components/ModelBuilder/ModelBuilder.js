@@ -1,19 +1,22 @@
 import React, { useState, useMemo, useRef } from 'react'
 import {
-  Grid,Paper,Typography,TextField,MenuItem,Button,RadioGroup,FormControlLabel,Radio,Table,TableBody,TableCell,TableContainer,TableHead,TableRow,Dialog,
-  DialogTitle,DialogContent, DialogActions,
-  Box
+  Grid, Paper, Typography, TextField, MenuItem, Button, RadioGroup, FormControlLabel, Radio, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Dialog,
+  DialogTitle, DialogContent, DialogActions,
+  Box, Snackbar
 } from '@material-ui/core'
 import { makeStyles } from '@material-ui/core/styles'
 import { generateModelCard } from '../../utils/spiceEmitter'
 import { DEVICE_CATEGORIES, SUBTYPE_DEFAULT_ROWS } from './deviceParams'
-import { saveCustomModel } from './saveModel'
+import {
+  saveCustomModel, listCustomModels, getCustomModel, updateCustomModel,
+  deleteCustomModel
+} from './saveModel'
 
 const useStyles = makeStyles((theme) => ({
   pageWrapper: {
     minHeight: 'calc(100vh - 64px)',
     backgroundColor: theme.palette.background.default,
-    padding: theme.spacing(2, 3)
+    padding: theme.spacing(1.5, 3)
   },
   root: {
     maxWidth: 1150,
@@ -21,17 +24,17 @@ const useStyles = makeStyles((theme) => ({
     margin: '0 auto'
   },
   headerBox: {
-    marginBottom: theme.spacing(1.5)
+    marginBottom: theme.spacing(1)
   },
   sectionPaper: {
-    padding: theme.spacing(2),
+    padding: theme.spacing(1.5),
     height: '100%',
     backgroundColor: theme.palette.background.paper,
     border: `1px solid ${theme.palette.divider}`
   },
   sectionTitle: {
     fontWeight: 600,
-    marginBottom: theme.spacing(1),
+    marginBottom: theme.spacing(0.75),
     color: theme.palette.text.primary
   },
   libraryRow: {
@@ -51,10 +54,10 @@ const useStyles = makeStyles((theme) => ({
     minWidth: 200
   },
   subtypeSelect: {
-    marginBottom: theme.spacing(1.5)
+    marginBottom: theme.spacing(1)
   },
   tableContainer: {
-    maxHeight: 270,
+    maxHeight: 195,
     border: `1px solid ${theme.palette.divider}`,
     borderRadius: 4
   },
@@ -72,7 +75,7 @@ const useStyles = makeStyles((theme) => ({
     display: 'flex',
     justifyContent: 'flex-end',
     gap: theme.spacing(1),
-    marginTop: theme.spacing(1.5)
+    marginTop: theme.spacing(1)
   },
   removeBtn: {
     backgroundColor: theme.palette.error.main,
@@ -85,8 +88,8 @@ const useStyles = makeStyles((theme) => ({
     }
   },
   previewBox: {
-    marginTop: theme.spacing(1),
-    padding: theme.spacing(1.5),
+    marginTop: theme.spacing(0.5),
+    padding: theme.spacing(1, 1.5),
     backgroundColor: theme.palette.type === 'dark' ? '#121212' : '#1e1e1e',
     color: '#9feaf9',
     fontFamily: 'monospace',
@@ -170,6 +173,10 @@ export default function ModelBuilder () {
   const [rawOverride, setRawOverride] = useState('')
 
   const [addOpen, setAddOpen] = useState(false)
+  const [editingId, setEditingId] = useState(null)
+  const [editOpen, setEditOpen] = useState(false)
+  const [savedModels, setSavedModels] = useState([])
+  const [loadingList, setLoadingList] = useState(false)
   const [newParamKey, setNewParamKey] = useState('')
   const [newParamVal, setNewParamVal] = useState('')
 
@@ -218,14 +225,58 @@ export default function ModelBuilder () {
     setRows(cloneRows('Diode'))
     setSelectedIdx(null)
     setRawOverride('')
+    setEditingId(null)
     setStatus({ ok: true, msg: 'Started a new model. Enter a Model name and edit parameters.' })
   }
 
-  const handleEditNotice = () => {
-    setStatus({
-      ok: true,
-      msg: 'Tip: Upload a .lib file to edit its parameters here, or connect saved-model Edit once backend PATCH is wired.'
-    })
+  const handleOpenEdit = async () => {
+    setEditOpen(true)
+    setLoadingList(true)
+    try {
+      const list = await listCustomModels()
+      setSavedModels(list)
+    } catch (err) {
+      setStatus({ ok: false, msg: 'Please log in to view your saved models.' })
+      setEditOpen(false)
+    } finally {
+      setLoadingList(false)
+    }
+  }
+
+  const handleSelectModel = async (id) => {
+    try {
+      const model = await getCustomModel(id)
+      const parsed = parseModelText(model.sanitized_content || '')
+      setName(model.name)
+      if (parsed) {
+        const mapped = findCategoryForSpiceType(parsed.rawType)
+        if (mapped) {
+          setCategoryId(mapped.categoryId)
+          setSubTypeId(mapped.subTypeId)
+        }
+        if (parsed.rows.length > 0) setRows(parsed.rows)
+        setRawOverride('')
+      } else {
+        setRawOverride(model.sanitized_content || '')
+      }
+      setEditingId(model.id)
+      setSelectedIdx(null)
+      setEditOpen(false)
+      setStatus({ ok: true, msg: `Loaded "${model.name}" for editing.` })
+    } catch (err) {
+      setStatus({ ok: false, msg: `Could not load model: ${err.message}` })
+    }
+  }
+
+  const handleDeleteModel = async (id, modelName) => {
+    try {
+      await deleteCustomModel(id)
+      setSavedModels((prev) => prev.filter((m) => m.id !== id))
+      if (editingId === id) setEditingId(null)
+      setStatus({ ok: true, msg: `Deleted "${modelName}".` })
+    } catch (err) {
+      setStatus({ ok: false, msg: `Could not delete "${modelName}".` })
+    }
   }
 
   const handleUploadClick = () => {
@@ -238,6 +289,14 @@ export default function ModelBuilder () {
   const handleFileChange = async (e) => {
     const file = e.target.files && e.target.files[0]
     if (!file) return
+    const lowerName = file.name.toLowerCase()
+    if (!lowerName.endsWith('.lib') && !lowerName.endsWith('.model')) {
+      setStatus({
+        ok: false,
+        msg: `Unsupported file type "${file.name}". Please upload a .lib or .model file.`
+      })
+      return
+    }
     try {
       const text = await file.text()
       const parsed = parseModelText(text)
@@ -255,9 +314,10 @@ export default function ModelBuilder () {
         setSelectedIdx(null)
         setStatus({ ok: true, msg: `Loaded "${file.name}" into the editor.` })
       } else {
-        setName(file.name.split('.')[0])
-        setRawOverride(text.trim())
-        setStatus({ ok: true, msg: `Loaded raw content from "${file.name}".` })
+        setStatus({
+          ok: false,
+          msg: `Invalid SPICE model file "${file.name}": no .model definition found.`
+        })
       }
     } catch (err) {
       setStatus({ ok: false, msg: `Could not read file: ${err.message}` })
@@ -307,8 +367,11 @@ export default function ModelBuilder () {
     setSaving(true)
     setStatus(null)
     try {
-      const saved = await saveCustomModel({ name, modelType: 'model', spiceText: preview })
-      setStatus({ ok: true, msg: `Saved "${saved.name}".` })
+      const saved = editingId
+        ? await updateCustomModel(editingId, { name, modelType: 'model', spiceText: preview })
+        : await saveCustomModel({ name, modelType: 'model', spiceText: preview })
+      setEditingId(saved.id)
+      setStatus({ ok: true, msg: editingId ? `Updated "${saved.name}".` : `Saved "${saved.name}".` })
     } catch (err) {
       const data = err.response && err.response.data
       const msg = (data && (data.name || data.detail || JSON.stringify(data))) || err.message
@@ -343,7 +406,7 @@ export default function ModelBuilder () {
                   <Button variant="outlined" size="small" onClick={handleNew}>
                     New
                   </Button>
-                  <Button variant="outlined" size="small" onClick={handleEditNotice}>
+                  <Button variant="outlined" size="small" onClick={handleOpenEdit}>
                     Edit
                   </Button>
                   <Button variant="outlined" size="small" onClick={handleUploadClick}>
@@ -352,7 +415,7 @@ export default function ModelBuilder () {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".lib,.model,.txt"
+                    accept=".lib,.model"
                     style={{ display: 'none' }}
                     onChange={handleFileChange}
                   />
@@ -372,7 +435,7 @@ export default function ModelBuilder () {
                   onClick={handleSave}
                   disabled={saving || !name.trim()}
                 >
-                  {saving ? 'Saving…' : 'Save'}
+                  {saving ? 'Saving…' : (editingId ? 'Update' : 'Save')}
                 </Button>
               </div>
             </Paper>
@@ -534,6 +597,76 @@ export default function ModelBuilder () {
             </Button>
           </DialogActions>
         </Dialog>
+
+        {/* Saved Models (Edit / Delete) Dialog */}
+        <Dialog open={editOpen} onClose={() => setEditOpen(false)} maxWidth="sm" fullWidth>
+          <DialogTitle>Saved Models</DialogTitle>
+          <DialogContent dividers>
+            {loadingList ? (
+              <Typography variant="body2" color="textSecondary">
+                Loading your saved models…
+              </Typography>
+            ) : savedModels.length === 0 ? (
+              <Typography variant="body2" color="textSecondary">
+                No saved models yet. Create one and click Save first.
+              </Typography>
+            ) : (
+              savedModels.map((m) => (
+                <Box
+                  key={m.id}
+                  display="flex"
+                  alignItems="center"
+                  justifyContent="space-between"
+                  py={1}
+                  borderBottom="1px solid rgba(128,128,128,0.2)"
+                >
+                  <div>
+                    <Typography variant="subtitle2">{m.name}</Typography>
+                    <Typography variant="caption" color="textSecondary">
+                      {m.model_type}
+                    </Typography>
+                  </div>
+                  <Box display="flex" style={{ gap: 8 }}>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      color="primary"
+                      onClick={() => handleSelectModel(m.id)}
+                    >
+                      Load
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      className={classes.removeBtn}
+                      onClick={() => handleDeleteModel(m.id, m.name)}
+                    >
+                      Delete
+                    </Button>
+                  </Box>
+                </Box>
+              ))
+            )}
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setEditOpen(false)}>Close</Button>
+          </DialogActions>
+        </Dialog>
+        {/* 👇 Paste <Snackbar ... /> right here! */}
+        <Snackbar
+          open={Boolean(status)}
+          autoHideDuration={4000}
+          onClose={() => setStatus(null)}
+          anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+          message={status ? status.msg : ''}
+          ContentProps={{
+            style: {
+              backgroundColor: status && status.ok ? '#2e7d32' : '#d32f2f',
+              color: '#fff',
+              fontWeight: 500
+            }
+          }}
+        />
       </div>
     </div>
   )

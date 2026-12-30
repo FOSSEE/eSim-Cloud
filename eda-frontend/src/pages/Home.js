@@ -164,6 +164,12 @@ const quickActions = [
     icon: <TimelineIcon />
   },
   {
+    title: 'Model Editor',
+    description: 'Create, edit and import SPICE device models and save them in your project model library',
+    to: '/model-builder',
+    icon: <MemoryIcon/>
+  },
+  {
     title: 'Gallery',
     description: 'Start from curated example circuits and reference designs.',
     to: '/gallery',
