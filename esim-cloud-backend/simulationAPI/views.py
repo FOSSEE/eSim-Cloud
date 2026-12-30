@@ -1,5 +1,8 @@
 from simulationAPI.serializers import TaskSerializer, \
-    simulationSerializer, simulationSaveSerializer
+    simulationSerializer, simulationSaveSerializer, \
+    SpiceModelSerializer, SpiceModelDetailSerializer, \
+    SpiceModelUploadSerializer
+from simulationAPI.helpers.spice_model_parser import sanitize_spice_model
 from simulationAPI.tasks import process_task, process_hdl_task
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
@@ -13,7 +16,7 @@ from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 from saveAPI.models import StateSave
 import uuid
-from .models import runtimeStat, Limit, simulation
+from .models import runtimeStat, Limit, simulation, SpiceModel
 from ltiAPI.models import ltiSession
 import celery.signals
 from celery import current_task
@@ -398,6 +401,146 @@ class GetLTISimResults(APIView):
             return Response(serialized.data, status=status.HTTP_200_OK)
         except ltiSession.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
+
+
+
+
+class SpiceModelUploadView(APIView):
+    """Upload a custom SPICE model file (.subckt, .lib, .model)."""
+    permission_classes = (IsAuthenticated,)
+    parser_classes = (MultiPartParser, FormParser,)
+
+    def post(self, request, *args, **kwargs):
+        logger.info('SpiceModel upload from user: %s', request.user.username)
+        serializer = SpiceModelUploadSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        validated = serializer.validated_data
+        validation_result = validated.pop('_validation_result')
+
+        if SpiceModel.objects.filter(
+                owner=request.user, name=validated['name']).exists():
+            return Response(
+                {'name': 'You already have a model named "{}". '
+                 'Please choose a different name or delete the '
+                 'existing one.'.format(validated['name'])},
+                status=status.HTTP_409_CONFLICT)
+
+        model_obj = SpiceModel.objects.create(
+            owner=request.user,
+            name=validated['name'],
+            model_type=validated['model_type'],
+            description=validated.get('description', ''),
+            raw_content=validated['raw_content'],
+            sanitized_content=validated['sanitized_content'],
+            subckt_name=validated['subckt_name'],
+            pin_count=validated['pin_count'],
+        )
+
+        response_data = SpiceModelSerializer(model_obj).data
+        response_data['validation'] = validation_result
+        return Response(response_data, status=status.HTTP_201_CREATED)
+
+
+class SpiceModelListView(APIView):
+    """List the current user's uploaded SPICE models."""
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, *args, **kwargs):
+        models = SpiceModel.objects.filter(owner=request.user)
+        serialized = SpiceModelSerializer(models, many=True)
+        return Response(serialized.data, status=status.HTTP_200_OK)
+
+
+class SpiceModelDetailView(APIView):
+    """Retrieve, update, or delete a specific SPICE model owned by the user."""
+    permission_classes = (IsAuthenticated,)
+    parser_classes = (MultiPartParser, FormParser,)
+
+    def get(self, request, pk):
+        try:
+            model_obj = SpiceModel.objects.get(id=pk, owner=request.user)
+        except SpiceModel.DoesNotExist:
+            return Response(
+                {'detail': 'Model not found or you do not have permission.'},
+                status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            SpiceModelDetailSerializer(model_obj).data,
+            status=status.HTTP_200_OK)
+
+    def patch(self, request, pk):
+        try:
+            model_obj = SpiceModel.objects.get(id=pk, owner=request.user)
+        except SpiceModel.DoesNotExist:
+            return Response(
+                {'detail': 'Model not found or you do not have permission.'},
+                status=status.HTTP_404_NOT_FOUND)
+
+        serializer = SpiceModelUploadSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        validated = serializer.validated_data
+        validation_result = validated.pop('_validation_result')
+
+        if SpiceModel.objects.filter(
+                owner=request.user, name=validated['name']
+        ).exclude(id=pk).exists():
+            return Response(
+                {'name': 'You already have another model named "{}".'.format(
+                    validated['name'])},
+                status=status.HTTP_409_CONFLICT)
+
+        model_obj.name = validated['name']
+        model_obj.model_type = validated['model_type']
+        model_obj.description = validated.get('description', model_obj.description)
+        model_obj.raw_content = validated['raw_content']
+        model_obj.sanitized_content = validated['sanitized_content']
+        model_obj.subckt_name = validated['subckt_name']
+        model_obj.pin_count = validated['pin_count']
+        model_obj.save()
+
+        response_data = SpiceModelDetailSerializer(model_obj).data
+        response_data['validation'] = validation_result
+        return Response(response_data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        try:
+            model_obj = SpiceModel.objects.get(id=pk, owner=request.user)
+        except SpiceModel.DoesNotExist:
+            return Response(
+                {'detail': 'Model not found or you do not have permission.'},
+                status=status.HTTP_404_NOT_FOUND)
+        model_name = model_obj.name
+        model_obj.delete()
+        return Response(
+            {'detail': 'Model "{}" deleted successfully.'.format(model_name)},
+            status=status.HTTP_200_OK)
+
+
+class SpiceModelValidateView(APIView):
+    """Re-validate an existing SPICE model through the sanitizer."""
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, pk):
+        try:
+            model_obj = SpiceModel.objects.get(id=pk, owner=request.user)
+        except SpiceModel.DoesNotExist:
+            return Response(
+                {'detail': 'Model not found or you do not have permission.'},
+                status=status.HTTP_404_NOT_FOUND)
+
+        result = sanitize_spice_model(model_obj.raw_content)
+        if result.is_valid:
+            model_obj.sanitized_content = result.sanitized_content
+            model_obj.subckt_name = result.metadata.get('subckt_name', '')
+            model_obj.pin_count = result.metadata.get('pin_count', 0)
+            model_obj.save()
+
+        response_data = SpiceModelSerializer(model_obj).data
+        response_data['validation'] = result.to_dict()
+        return Response(response_data, status=status.HTTP_200_OK)
 
 
 @ celery.signals.task_prerun.connect
